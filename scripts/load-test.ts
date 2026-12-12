@@ -76,7 +76,12 @@ async function main() {
   const hot = accounts[0];
   const others = accounts.slice(1);
 
+  const status = async () => (await (await fetch(`${BASE}/read/status`)).json()) as any;
+  const kafka = (await status()).kafkaEnabled as boolean;
+  if (!kafka && process.env.REQUIRE_KAFKA === 'true') check('Kafka is enabled on the server', false);
+
   const results = [
+    await run('Balance reads', () => ({ method: 'GET', path: `/accounts/${pick(accounts)}` })),
     await run('Transfers between random accounts', () => {
       const from = pick(accounts);
       let to = pick(accounts);
@@ -86,8 +91,11 @@ async function main() {
     await run('Transfers out of one hot account', () => (
       { method: 'POST', path: '/transfers', body: { fromAccountId: hot, toAccountId: pick(others), amount: 1, currency: 'INR' } }
     )),
-    await run('Balance reads', () => ({ method: 'GET', path: `/accounts/${pick(accounts)}` })),
   ];
+
+  // How far behind is the read side at the moment the write load stops, and how fast does it catch up?
+  const stoppedAt = Date.now();
+  const atStop = kafka ? await status() : undefined;
 
   // Correctness after the load
   check('no request failed', results.every((r) => r.failed === 0), results.map((r) => r.failed));
@@ -97,16 +105,16 @@ async function main() {
     `SELECT count(*)::int AS n FROM accounts a
       WHERE a.balance <> COALESCE((SELECT sum(amount) FROM entries e WHERE e.account_id = a.id), 0)`)).n === 0);
 
-  const status = async () => (await (await fetch(`${BASE}/read/status`)).json()) as any;
   let drain = 'Kafka was disabled, so the read side was not measured.';
-  if ((await status()).kafkaEnabled) {
-    const started = Date.now();
-    let s = await status();
-    while ((s.unpublishedEvents > 0 || s.pendingEvents > 0) && Date.now() - started < 300_000) {
-      await new Promise((r) => setTimeout(r, 500));
+  if (kafka) {
+    let s = atStop;
+    while ((s.unpublishedEvents > 0 || s.pendingEvents > 0) && Date.now() - stoppedAt < 300_000) {
+      await new Promise((r) => setTimeout(r, 200));
       s = await status();
     }
-    drain = `The read side (outbox, Kafka, consumer) caught up ${((Date.now() - started) / 1000).toFixed(1)} s after the last request.`;
+    const events = results.slice(1).reduce((n, r) => n + r.total * 2, 0); // each transfer emits 2 events
+    drain = `Read side: ${events} events went through outbox, Kafka and the consumer; ${atStop.pendingEvents} were still in flight ` +
+      `when the write load stopped and all were applied ${((Date.now() - stoppedAt) / 1000).toFixed(1)} s later.`;
     check('read side caught up after the load', s.unpublishedEvents === 0 && s.pendingEvents === 0, s);
     check('read model equals the ledger for every account', s.mismatchedAccounts === 0, s);
   }
@@ -116,7 +124,7 @@ async function main() {
     `|---|---:|---:|---:|---:|---:|---:|`,
     ...results.map((r) => `| ${r.title} | ${r.rps} | ${r.p50} ms | ${r.p975} ms | ${r.p99} ms | ${r.total} | ${r.failed} |`),
     ``,
-    `${CONNECTIONS} connections, ${DURATION} s per scenario, ${cpus().length} CPU cores shared by API, PostgreSQL, Kafka and the load generator.`,
+    `${CONNECTIONS} connections, ${DURATION} s per scenario, one API process, ${cpus().length} CPU cores shared with PostgreSQL, Kafka and the load generator.`,
     drain,
   ].join('\n');
   console.log('\n' + table);

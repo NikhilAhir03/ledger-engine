@@ -67,3 +67,37 @@ jobs:
           tail -n 200 app.log || true
           tail -n 200 /tmp/ledger-crash-test-server.log || true
           docker compose --profile observability logs --tail 100
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PAYOUT_MAX_ATTEMPTS: "4"
+      PAYOUT_BACKOFF_BASE_MS: "100"
+      REQUIRE_KAFKA: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Build the image and run the API in a container
+        run: docker compose --profile app up -d --build --wait
+
+      - run: npm ci
+      - name: Tests against the containerised API
+        run: |
+          npm run race-test
+          npm run payout-test
+          npm run projection-test
+
+      - name: Image runs as non-root and stops cleanly
+        run: |
+          test "$(docker compose --profile app exec -T app whoami)" = "node"
+          docker compose --profile app stop -t 20 app
+          test "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose --profile app ps -aq app)")" = "0"
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose --profile app logs --tail 200

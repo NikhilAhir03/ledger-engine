@@ -21,8 +21,9 @@ services:
       - start
       - --mode=dev-container
       - --smp=1
-      - --kafka-addr=PLAINTEXT://0.0.0.0:9092
-      - --advertise-kafka-addr=PLAINTEXT://localhost:9092
+      # Two listeners: "external" for programs on your machine, "internal" for other containers.
+      - --kafka-addr=internal://0.0.0.0:29092,external://0.0.0.0:9092
+      - --advertise-kafka-addr=internal://kafka:29092,external://localhost:9092
     ports:
       - "9092:9092"
     healthcheck:
@@ -63,3 +64,23 @@ services:
       interval: 3s
       timeout: 3s
       retries: 30
+
+  # Optional: run the API itself in Docker instead of `npm run start:dev`:
+  #   docker compose --profile app up -d --build --wait
+  app:
+    build: .
+    profiles: ["app"]
+    # Migrations take an advisory lock, so several replicas can start at the same time.
+    command: ["sh", "-c", "node dist/migrate.js && exec node dist/main.js"]
+    environment:
+      DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger
+      KAFKA_BROKERS: kafka:29092
+      PAYOUT_MAX_ATTEMPTS: ${PAYOUT_MAX_ATTEMPTS:-5}
+      PAYOUT_BACKOFF_BASE_MS: ${PAYOUT_BACKOFF_BASE_MS:-1000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy

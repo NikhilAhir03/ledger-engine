@@ -151,6 +151,16 @@ The bank is behind the `BankClient` interface. `FakeBankClient` simulates all of
 
 `projection-test` proves the first three: it publishes every event a second time and expects an identical read model, then rebuilds and expects it again.
 
+## Run everything in Docker
+
+```bash
+docker compose --profile app up -d --build --wait   # builds the image, runs migrations, starts the API on :3000
+```
+
+The image is a two-stage build (compile, then production dependencies only), runs as the non-root `node` user,
+has a health check on `/health/ready` and shuts down cleanly on `SIGTERM` (in-flight work is finished first).
+CI builds this image and runs the tests against the container.
+
 ## Crash recovery
 
 `npm run crash-test` runs 10 transfer clients and 4 payout clients against the API and kills it with `SIGKILL`
@@ -217,4 +227,5 @@ Not in scope: authentication, multi-currency conversion, a real bank integration
 - [x] Observability: Prometheus metrics, health checks, Grafana dashboard
 - [ ] Distributed tracing across the outbox and Kafka
 - [x] Load test and crash-recovery test (`kill -9` under load)
-- [ ] Container image and infrastructure as code
+- [x] Container image, tested in CI
+- [ ] Infrastructure as code for a cloud deployment

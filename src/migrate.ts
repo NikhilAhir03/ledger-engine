@@ -4,9 +4,12 @@ import { join } from 'path';
 import { Client } from 'pg';
 
 // Minimal migration runner: applies db/migrations/*.sql in order, once each.
+// Lives in src/ so the production image can run it as `node dist/migrate.js`.
 async function main() {
   const client = new Client({ connectionString: process.env.DATABASE_URL ?? 'postgres://ledger:ledger@localhost:5432/ledger' });
   await client.connect();
+  // Only one migrator at a time, even if several instances start together. Released on disconnect.
+  await client.query('SELECT pg_advisory_lock(7234001)');
   await client.query(`CREATE TABLE IF NOT EXISTS schema_migrations (name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
 
   const dir = join(__dirname, '..', 'db', 'migrations');
