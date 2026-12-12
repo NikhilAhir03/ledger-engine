@@ -19,8 +19,8 @@ jobs:
           node-version: 20
           cache: npm
 
-      - name: Start Postgres and Kafka (same compose file developers use)
-        run: docker compose up -d --wait
+      - name: Start Postgres, Kafka, Prometheus and Grafana (same compose file developers use)
+        run: docker compose --profile observability up -d --wait
 
       - run: npm ci
       - run: npm run typecheck
@@ -48,8 +48,11 @@ jobs:
           docker compose exec -T kafka rpk topic consume ledger.events -n 3 -o start | grep -c '"topic"'
           docker compose exec -T kafka rpk topic consume ledger.payouts.dlq -n 1 -o start | grep 'payout.dead_lettered'
 
+      - name: Metrics, Prometheus scrape and every Grafana dashboard query
+        run: npm run observability-check
+
       - name: Logs on failure
         if: failure()
         run: |
           tail -n 200 app.log || true
-          docker compose logs --tail 100
+          docker compose --profile observability logs --tail 100

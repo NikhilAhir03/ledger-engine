@@ -3,6 +3,7 @@ import { AccountsController } from './accounts/accounts.controller';
 import { DbModule } from './db/db.module';
 import { KafkaService } from './kafka/kafka.service';
 import { LedgerService } from './ledger/ledger.service';
+import { OpsController } from './observability/ops.controller';
 import { OutboxRelay } from './outbox/outbox.relay';
 import { BANK_CLIENT, FakeBankClient } from './payouts/bank.client';
 import { PayoutWorker } from './payouts/payout.worker';
@@ -16,7 +17,7 @@ import { TransfersService } from './transfers/transfers.service';
 
 @Module({
   imports: [DbModule],
-  controllers: [AccountsController, TransfersController, PayoutsController, ReadModelController],
+  controllers: [AccountsController, TransfersController, PayoutsController, ReadModelController, OpsController],
   providers: [
     LedgerService,
     TransfersService,

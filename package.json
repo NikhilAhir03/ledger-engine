@@ -13,6 +13,7 @@
     "payout-test": "ts-node scripts/payout-test.ts",
     "projection-test": "ts-node scripts/projection-test.ts",
     "rebuild-read-model": "ts-node scripts/rebuild-read-model.ts",
+    "observability-check": "ts-node scripts/observability-check.ts",
     "test:e2e": "npm run race-test && npm run payout-test && npm run projection-test"
   },
   "dependencies": {
@@ -24,6 +25,7 @@
     "dotenv": "^16.6.1",
     "kafkajs": "^2.2.4",
     "pg": "^8.12.0",
+    "prom-client": "^15.1.3",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.1"
   },

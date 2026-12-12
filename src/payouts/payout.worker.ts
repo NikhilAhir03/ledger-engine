@@ -3,6 +3,7 @@ import { PoolClient } from 'pg';
 import { DbService } from '../db/db.service';
 import { DLQ_TOPIC } from '../kafka/kafka.service';
 import { LedgerService, PAYOUT_CLEARING_ACCOUNT_ID, WORLD_ACCOUNT_ID } from '../ledger/ledger.service';
+import { bankCallsTotal, payoutsFinalizedTotal } from '../observability/metrics';
 import { BANK_CLIENT, BankClient, PermanentBankError } from './bank.client';
 import { PAYOUT_COLUMNS } from './payouts.service';
 
@@ -84,24 +85,27 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
   }
 
   private async process(p: ClaimedPayout) {
+    let bankReference: string;
     try {
-      const { bankReference } = await this.bank.send({
+      ({ bankReference } = await this.bank.send({
         payoutId: p.id,
         amount: p.amount,
         currency: p.currency,
         destination: p.destination,
-      });
-      await this.settle(p, bankReference);
+      }));
     } catch (err) {
       const message = (err as Error).message;
       if (err instanceof PermanentBankError) {
-        await this.reverse(p, `rejected by bank: ${message}`, false);
-      } else if (p.attempts >= this.maxAttempts) {
-        await this.giveUp(p, message);
-      } else {
-        await this.scheduleRetry(p, message);
+        bankCallsTotal.inc({ outcome: 'permanent_error' });
+        return this.reverse(p, `rejected by bank: ${message}`, false);
       }
+      bankCallsTotal.inc({ outcome: 'transient_error' });
+      return p.attempts >= this.maxAttempts ? this.giveUp(p, message) : this.scheduleRetry(p, message);
     }
+    bankCallsTotal.inc({ outcome: 'ok' });
+    // If this throws (e.g. database down) the payout stays RESERVED and is retried after the
+    // lease expires; the bank call is idempotent, so the retry cannot pay twice.
+    await this.settle(p, bankReference);
   }
 
   /** Saga step 3a: clearing -> world. */
@@ -125,7 +129,9 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
       await this.ledger.emit(c, { aggregateType: 'payout', aggregateId: p.id, eventType: 'payout.settled', payload: payout });
       return true;
     });
-    if (done) this.log.log(`payout ${p.id} settled (${bankReference}) after ${p.attempts} attempt(s)`);
+    if (!done) return;
+    payoutsFinalizedTotal.inc({ status: 'SETTLED' });
+    this.log.log(`payout ${p.id} settled (${bankReference}) after ${p.attempts} attempt(s)`);
   }
 
   /** Saga step 3b (compensation): clearing -> user. */
@@ -153,7 +159,9 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
       }
       return true;
     });
-    if (done) this.log.warn(`payout ${p.id} reversed: ${reason}`);
+    if (!done) return;
+    payoutsFinalizedTotal.inc({ status: 'REVERSED' });
+    this.log.warn(`payout ${p.id} reversed: ${reason}`);
   }
 
   /**
@@ -166,8 +174,8 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
       status = await this.bank.getStatus(p.id);
     } catch (err) {
       // Can't tell what happened: park it for a human and alert via the DLQ. Money stays in clearing.
-      await this.db.tx(async (c) => {
-        if (!(await this.lockIfReserved(c, p.id))) return;
+      const parked = await this.db.tx(async (c) => {
+        if (!(await this.lockIfReserved(c, p.id))) return false;
         const { rows: [payout] } = await c.query(
           `UPDATE payouts SET next_attempt_at = 'infinity', locked_until = NULL, updated_at = now(),
                   failure_reason = $2 WHERE id = $1 RETURNING ${PAYOUT_COLUMNS}`,
@@ -176,7 +184,12 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
         await this.ledger.emit(c, {
           aggregateType: 'payout', aggregateId: p.id, eventType: 'payout.needs_reconciliation', payload: payout, topic: DLQ_TOPIC,
         });
+        return true;
       });
+      if (parked) {
+        payoutsFinalizedTotal.inc({ status: 'NEEDS_RECONCILIATION' });
+        this.log.error(`payout ${p.id} parked for manual reconciliation`);
+      }
       return;
     }
     if (status.status === 'PAID') return this.settle(p, status.bankReference);

@@ -1,0 +1,8 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: ledger-engine
+    static_configs:
+      # The API runs on the host (npm run start:dev); host.docker.internal reaches it from the container.
+      - targets: ["host.docker.internal:3000"]

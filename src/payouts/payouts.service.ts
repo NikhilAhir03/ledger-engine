@@ -2,6 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import { claimIdempotencyKey, hashRequest, saveIdempotentResponse } from '../common/idempotency';
 import { DbService } from '../db/db.service';
 import { LedgerService, PAYOUT_CLEARING_ACCOUNT_ID } from '../ledger/ledger.service';
+import { payoutsCreatedTotal } from '../observability/metrics';
 
 export interface PayoutInput {
   accountId: string;
@@ -21,8 +22,8 @@ export class PayoutsService {
   ) {}
 
   /** Saga step 1: reserve the funds and record the payout, atomically. The worker does the rest. */
-  create(input: PayoutInput, idempotencyKey: string) {
-    return this.db.tx(async (c) => {
+  async create(input: PayoutInput, idempotencyKey: string) {
+    const result = await this.db.tx(async (c) => {
       const { replay } = await claimIdempotencyKey(c, idempotencyKey, hashRequest('payout', input));
       if (replay) return replay;
 
@@ -49,6 +50,8 @@ export class PayoutsService {
       await saveIdempotentResponse(c, idempotencyKey, payout);
       return payout;
     });
+    payoutsCreatedTotal.inc({ result: 'replayed' in result ? 'replayed' : 'reserved' });
+    return result;
   }
 
   async get(id: string) {

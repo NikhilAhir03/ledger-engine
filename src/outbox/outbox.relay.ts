@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { Partitioners, Producer } from 'kafkajs';
 import { DbService } from '../db/db.service';
 import { KafkaService } from '../kafka/kafka.service';
+import { outboxPublishedTotal } from '../observability/metrics';
 
 /**
  * Polls the outbox table and publishes events to Kafka (at-least-once delivery).
@@ -58,7 +59,7 @@ export class OutboxRelay implements OnModuleInit, OnModuleDestroy {
             WHERE published_at IS NULL ORDER BY id LIMIT 200
             FOR UPDATE SKIP LOCKED`,
         );
-        if (rows.length === 0) return 0;
+        if (rows.length === 0) return undefined;
 
         const byTopic = new Map<string, typeof rows>();
         for (const r of rows) byTopic.set(r.topic, [...(byTopic.get(r.topic) ?? []), r]);
@@ -74,9 +75,9 @@ export class OutboxRelay implements OnModuleInit, OnModuleDestroy {
           })),
         });
         await c.query(`UPDATE outbox SET published_at = now() WHERE id = ANY($1::bigint[])`, [rows.map((r) => r.id)]);
-        return rows.length;
+        return [...byTopic].map(([topic, msgs]) => ({ topic, count: msgs.length }));
       });
-      if (published) this.log.debug(`published ${published} events`);
+      for (const { topic, count } of published || []) outboxPublishedTotal.inc({ topic }, count);
     } catch (err) {
       // Nothing was marked published, so the same rows are retried on the next tick.
       this.log.error(`relay tick failed: ${(err as Error).message}`);

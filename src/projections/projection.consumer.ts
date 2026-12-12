@@ -1,6 +1,7 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Consumer, KafkaMessage } from 'kafkajs';
 import { EVENTS_TOPIC, KafkaService } from '../kafka/kafka.service';
+import { projectionEventsTotal } from '../observability/metrics';
 import { LedgerEvent, ProjectionService } from './projection.service';
 
 /**
@@ -47,12 +48,14 @@ export class ProjectionConsumer implements OnModuleInit, OnModuleDestroy {
     if (!event) {
       // A message that can never be parsed must not block the partition forever.
       this.stats.invalid++;
+      projectionEventsTotal.inc({ result: 'invalid' });
       this.log.error(`skipping invalid message at offset ${message.offset}`);
       return;
     }
     // If this throws (e.g. database down), kafkajs retries the same message: nothing is lost.
     const result = await this.projection.apply(event);
     this.stats[result]++;
+    projectionEventsTotal.inc({ result });
   }
 
   private parse(message: KafkaMessage): LedgerEvent | undefined {

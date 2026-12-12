@@ -91,6 +91,8 @@ curl localhost:3000/payouts/<payoutId>
 | GET | `/read/accounts/:id/summary` | Balance and totals from the read model (eventually consistent) |
 | GET | `/read/accounts/:id/daily` | Credits and debits per day |
 | GET | `/read/status` | Read-side lag and a consistency check against the ledger |
+| GET | `/health/live`, `/health/ready` | Liveness, and readiness (database reachable) |
+| GET | `/metrics` | Prometheus metrics |
 
 ## Events
 
@@ -141,6 +143,30 @@ The bank is behind the `BankClient` interface. `FakeBankClient` simulates all of
 
 `projection-test` proves the first three: it publishes every event a second time and expects an identical read model, then rebuilds and expects it again.
 
+## Observability
+
+```bash
+docker compose --profile observability up -d --wait
+npm run observability-check     # verifies the whole chain below
+```
+
+- Grafana dashboard: http://localhost:3001/d/ledger-engine (no login needed)
+- Prometheus: http://localhost:9090
+
+| Metric | What it tells you |
+|---|---|
+| `http_request_duration_seconds` | Request rate, latency percentiles and status codes per route |
+| `ledger_transfers_total{result}` | Transfers committed vs answered from the idempotency store |
+| `outbox_unpublished_events`, `outbox_oldest_unpublished_age_seconds` | Outbox backlog. This is the alert for "Kafka is down or the relay is stuck" |
+| `outbox_published_events_total{topic}` | Events published; anything on the dead-letter topic deserves a look |
+| `payout_bank_calls_total{outcome}`, `payouts_finalized_total{status}` | Bank health and payout results, including `NEEDS_RECONCILIATION` |
+| `payouts_in_flight` | Payouts reserved but not finished; should return to 0 |
+| `projection_events_total{result}` | Read-model consumer throughput and skipped duplicates |
+| `pg_pool_connections{state}` | Pool saturation (`waiting` > 0 means requests queue for a connection) |
+
+Counters are incremented after the database transaction commits, so a rolled-back request is never counted.
+CI checks that Prometheus scrapes the API and that every query used by the dashboard returns data.
+
 ## Design decisions
 
 - **Pessimistic row locks instead of SERIALIZABLE with retries.** Simpler to reason about; the cost is lower throughput on one very hot account.
@@ -160,6 +186,7 @@ Not in scope: authentication, multi-currency conversion, a real bank integration
 - [x] Transactional outbox and Kafka relay
 - [x] Payout saga: leases, backoff, compensation, dead-letter topic
 - [x] Read models from Kafka events: idempotent consumer, rebuild
-- [ ] Observability: metrics, tracing, dashboard
+- [x] Observability: Prometheus metrics, health checks, Grafana dashboard
+- [ ] Distributed tracing across the outbox and Kafka
 - [ ] Load and chaos tests with published numbers
 - [ ] Container image and infrastructure as code
