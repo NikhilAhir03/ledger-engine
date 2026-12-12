@@ -1,0 +1,83 @@
+import { Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
+import { PoolClient } from 'pg';
+
+export const WORLD_ACCOUNT_ID = '00000000-0000-4000-8000-000000000001';
+export const PAYOUT_CLEARING_ACCOUNT_ID = '00000000-0000-4000-8000-000000000002';
+
+export interface Posting {
+  fromAccountId: string;
+  toAccountId: string;
+  amount: number | string; // minor units
+  currency: string;
+  reference?: string | null;
+  /** Unique per posting. Doubles as a guard: the same posting can never be written twice. */
+  postingKey: string;
+}
+
+export interface OutboxEvent {
+  aggregateType: string;
+  aggregateId: string;
+  eventType: string;
+  payload: unknown;
+  topic?: string;
+}
+
+/**
+ * The only place that moves money. Must be called inside an open DB transaction,
+ * so callers can combine a posting with their own state changes atomically.
+ */
+@Injectable()
+export class LedgerService {
+  async post(c: PoolClient, p: Posting) {
+    if (p.fromAccountId === p.toAccountId) {
+      throw new UnprocessableEntityException('cannot post to the same account');
+    }
+    const amount = BigInt(p.amount);
+    const currency = p.currency.toUpperCase();
+
+    // Lock both accounts in id order -> no deadlocks between opposite transfers.
+    const { rows: accounts } = await c.query(
+      `SELECT id, currency, balance, allow_negative FROM accounts
+        WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
+      [[p.fromAccountId, p.toAccountId]],
+    );
+    const from = accounts.find((a) => a.id === p.fromAccountId);
+    const to = accounts.find((a) => a.id === p.toAccountId);
+    if (!from || !to) throw new NotFoundException('account not found');
+    if (from.currency !== currency || to.currency !== currency) {
+      throw new UnprocessableEntityException('currency mismatch');
+    }
+    if (!from.allow_negative && BigInt(from.balance) < amount) {
+      throw new UnprocessableEntityException('insufficient funds');
+    }
+
+    const { rows: [txn] } = await c.query(
+      `INSERT INTO transactions (idempotency_key, reference) VALUES ($1, $2) RETURNING id, created_at`,
+      [p.postingKey, p.reference ?? null],
+    );
+    await c.query(
+      `INSERT INTO entries (transaction_id, account_id, amount) VALUES ($1, $2, $3), ($1, $4, $5)`,
+      [txn.id, from.id, (-amount).toString(), to.id, amount.toString()],
+    );
+    await c.query(`UPDATE accounts SET balance = balance - $2 WHERE id = $1`, [from.id, amount.toString()]);
+    await c.query(`UPDATE accounts SET balance = balance + $2 WHERE id = $1`, [to.id, amount.toString()]);
+
+    return {
+      transactionId: txn.id as string,
+      fromAccountId: from.id as string,
+      toAccountId: to.id as string,
+      amount: amount.toString(),
+      currency,
+      reference: p.reference ?? null,
+      createdAt: txn.created_at as Date,
+    };
+  }
+
+  async emit(c: PoolClient, e: OutboxEvent) {
+    await c.query(
+      `INSERT INTO outbox (aggregate_type, aggregate_id, event_type, payload, topic)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [e.aggregateType, e.aggregateId, e.eventType, e.payload, e.topic ?? 'ledger.events'],
+    );
+  }
+}
