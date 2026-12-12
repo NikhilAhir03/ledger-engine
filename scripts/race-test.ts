@@ -5,20 +5,11 @@
  *
  * Run against a live server:  npm run race-test
  */
-import 'dotenv/config';
 import { randomUUID } from 'crypto';
+import { call, get } from './lib/api';
 
-const BASE = process.env.BASE_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
 const WORLD = '00000000-0000-4000-8000-000000000001';
-
-async function post(path: string, body: unknown, key?: string) {
-  const res = await fetch(BASE + path, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', ...(key ? { 'idempotency-key': key } : {}) },
-    body: JSON.stringify(body),
-  });
-  return { status: res.status, body: await res.json() };
-}
+const post = (path: string, body: unknown, key?: string) => call('POST', path, body, key);
 
 async function main() {
   const a = (await post('/accounts', { name: 'alice', currency: 'INR' })).body;
@@ -33,8 +24,8 @@ async function main() {
   const results = await Promise.all(requests);
 
   const created = new Set(results.filter((r) => r.status === 201).map((r) => r.body.transactionId));
-  const balA = (await (await fetch(`${BASE}/accounts/${a.id}`)).json()).balance;
-  const balB = (await (await fetch(`${BASE}/accounts/${b.id}`)).json()).balance;
+  const balA = (await get(`/accounts/${a.id}`)).balance;
+  const balB = (await get(`/accounts/${b.id}`)).balance;
   const statuses = results.reduce<Record<number, number>>((m, r) => ((m[r.status] = (m[r.status] ?? 0) + 1), m), {});
 
   console.log({ statuses, uniqueTransactions: created.size, balanceA: balA, balanceB: balB });

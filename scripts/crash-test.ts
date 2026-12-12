@@ -16,6 +16,7 @@ import { createWriteStream } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { DbService } from '../src/db/db.service';
+import { authHeaders, get } from './lib/api';
 
 const PORT = Number(process.env.PORT ?? 3000);
 const BASE = `http://localhost:${PORT}`;
@@ -78,7 +79,7 @@ async function reliablePost(path: string, body: unknown, key: string) {
     try {
       const res = await fetch(BASE + path, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'idempotency-key': key },
+        headers: { 'content-type': 'application/json', 'idempotency-key': key, ...authHeaders },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(5000),
       });
@@ -140,7 +141,7 @@ async function main() {
     { transfers, payouts: payouts.length, interrupted: interrupted.size });
 
   // Wait until the system is quiet: every payout finished, outbox drained, read side caught up.
-  const status = async () => (await (await fetch(`${BASE}/read/status`)).json()) as any;
+  const status = () => get('/read/status');
   const kafka = (await status()).kafkaEnabled as boolean;
   if (!kafka && process.env.REQUIRE_KAFKA === 'true') check('Kafka is enabled on the server', false);
   const deadline = Date.now() + 120_000;
@@ -198,7 +199,7 @@ async function main() {
   if (kafka) {
     check('no event was lost: outbox fully published and consumed', s.unpublishedEvents === 0 && s.pendingEvents === 0, s);
     check('read model equals the ledger for every account', s.mismatchedAccounts === 0, s);
-    const read = (await (await fetch(`${BASE}/read/accounts/${payer.id}/summary`)).json()) as any;
+    const read = await get(`/read/accounts/${payer.id}/summary`);
     check('read model shows the same payer balance', read.balance === payerBalance, read);
   } else {
     console.log('SKIP  Kafka checks (KAFKA_ENABLED=false)');

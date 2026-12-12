@@ -2,22 +2,12 @@
  * End-to-end test of the payout saga against a running server:  npm run payout-test
  * Uses the same .env as the server, so PAYOUT_MAX_ATTEMPTS matches on both sides.
  */
-import 'dotenv/config';
 import { randomUUID } from 'crypto';
+import { call } from './lib/api';
 
-const BASE = process.env.BASE_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
 const WORLD = '00000000-0000-4000-8000-000000000001';
 const CLEARING = '00000000-0000-4000-8000-000000000002';
 const MAX_ATTEMPTS = Number(process.env.PAYOUT_MAX_ATTEMPTS ?? 5);
-
-async function call(method: string, path: string, body?: unknown, key?: string) {
-  const res = await fetch(BASE + path, {
-    method,
-    headers: { 'content-type': 'application/json', ...(key ? { 'idempotency-key': key } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, body: await res.json() };
-}
 
 let failures = 0;
 function check(name: string, ok: boolean, detail?: unknown) {

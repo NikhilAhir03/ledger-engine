@@ -1,8 +1,11 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { AccountsController } from './accounts/accounts.controller';
+import { ApiKeyGuard } from './auth/api-key.guard';
 import { DbModule } from './db/db.module';
 import { KafkaService } from './kafka/kafka.service';
 import { LedgerService } from './ledger/ledger.service';
+import { MaintenanceService } from './maintenance/maintenance.service';
 import { OpsController } from './observability/ops.controller';
 import { OutboxRelay } from './outbox/outbox.relay';
 import { BANK_CLIENT, FakeBankClient } from './payouts/bank.client';
@@ -27,6 +30,8 @@ import { TransfersService } from './transfers/transfers.service';
     OutboxRelay,
     ProjectionService,
     ProjectionConsumer,
+    MaintenanceService,
+    { provide: APP_GUARD, useClass: ApiKeyGuard },
     // Swap FakeBankClient for a real bank/PSP client (Razorpay X, Cashfree, Stripe...) behind the same interface.
     { provide: BANK_CLIENT, useClass: FakeBankClient },
   ],

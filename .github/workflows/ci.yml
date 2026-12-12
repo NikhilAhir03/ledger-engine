@@ -42,6 +42,8 @@ jobs:
         run: npm run payout-test
       - name: Read-model test (through Kafka, redelivery, rebuild)
         run: npm run projection-test
+      - name: Retention cleanup test
+        run: npm run maintenance-test
 
       - name: Events really are in Kafka
         run: |
@@ -75,6 +77,8 @@ jobs:
       PAYOUT_MAX_ATTEMPTS: "4"
       PAYOUT_BACKOFF_BASE_MS: "100"
       REQUIRE_KAFKA: "true"
+      API_KEYS: "ci-key-one,ci-key-two"   # this job runs with authentication switched on
+      API_KEY: "ci-key-two"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -86,11 +90,23 @@ jobs:
         run: docker compose --profile app up -d --build --wait
 
       - run: npm ci
+      - name: Authentication is enforced
+        run: |
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          url=localhost:3000/accounts/00000000-0000-4000-8000-000000000001
+          test "$(code $url)" = 401
+          test "$(code -H 'Authorization: Bearer wrong-key' $url)" = 401
+          test "$(code -H 'Authorization: Bearer ci-key-one' $url)" = 200
+          test "$(code -H 'X-API-Key: ci-key-two' $url)" = 200
+          test "$(code localhost:3000/health/ready)" = 200
+          test "$(code localhost:3000/metrics)" = 200
+
       - name: Tests against the containerised API
         run: |
           npm run race-test
           npm run payout-test
           npm run projection-test
+          npm run maintenance-test
 
       - name: Image runs as non-root and stops cleanly
         run: |

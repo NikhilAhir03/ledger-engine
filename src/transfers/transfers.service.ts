@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { claimIdempotencyKey, hashRequest, saveIdempotentResponse } from '../common/idempotency';
+import { claimIdempotencyKey, hashRequest, rethrowExpiredKey, saveIdempotentResponse } from '../common/idempotency';
 import { DbService } from '../db/db.service';
 import { LedgerService } from '../ledger/ledger.service';
 import { transfersTotal } from '../observability/metrics';
@@ -34,7 +34,7 @@ export class TransfersService {
       });
       await saveIdempotentResponse(c, idempotencyKey, response);
       return response;
-    });
+    }).catch(rethrowExpiredKey);
     // Counted after commit, so a rolled-back request is never counted.
     transfersTotal.inc({ result: 'replayed' in result ? 'replayed' : 'completed' });
     return result;

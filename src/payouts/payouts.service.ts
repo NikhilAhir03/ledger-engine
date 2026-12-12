@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { claimIdempotencyKey, hashRequest, saveIdempotentResponse } from '../common/idempotency';
+import { claimIdempotencyKey, hashRequest, rethrowExpiredKey, saveIdempotentResponse } from '../common/idempotency';
 import { DbService } from '../db/db.service';
 import { LedgerService, PAYOUT_CLEARING_ACCOUNT_ID } from '../ledger/ledger.service';
 import { payoutsCreatedTotal } from '../observability/metrics';
@@ -49,7 +49,7 @@ export class PayoutsService {
       });
       await saveIdempotentResponse(c, idempotencyKey, payout);
       return payout;
-    });
+    }).catch(rethrowExpiredKey);
     payoutsCreatedTotal.inc({ result: 'replayed' in result ? 'replayed' : 'reserved' });
     return result;
   }

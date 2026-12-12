@@ -14,8 +14,8 @@ import { randomUUID } from 'crypto';
 import { appendFileSync } from 'fs';
 import { cpus } from 'os';
 import { DbService } from '../src/db/db.service';
+import { BASE, authHeaders, get } from './lib/api';
 
-const BASE = process.env.BASE_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
 const WORLD = '00000000-0000-4000-8000-000000000001';
 const DURATION = Number(process.env.LOAD_DURATION_S ?? 15);
 const CONNECTIONS = Number(process.env.LOAD_CONNECTIONS ?? 50);
@@ -24,7 +24,7 @@ const ACCOUNTS = 200;
 async function post(path: string, body: unknown, key?: string) {
   const res = await fetch(BASE + path, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...(key ? { 'idempotency-key': key } : {}) },
+    headers: { 'content-type': 'application/json', ...authHeaders, ...(key ? { 'idempotency-key': key } : {}) },
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(`${path} -> ${res.status} ${await res.text()}`);
@@ -52,7 +52,7 @@ async function run(title: string, request: () => { method: 'GET' | 'POST'; path:
             ...req,
             method: r.method,
             path: r.path,
-            headers: { 'content-type': 'application/json', 'idempotency-key': randomUUID() },
+            headers: { 'content-type': 'application/json', 'idempotency-key': randomUUID(), ...authHeaders },
             body: r.body ? JSON.stringify(r.body) : undefined,
           };
         },
@@ -76,7 +76,7 @@ async function main() {
   const hot = accounts[0];
   const others = accounts.slice(1);
 
-  const status = async () => (await (await fetch(`${BASE}/read/status`)).json()) as any;
+  const status = () => get('/read/status');
   const kafka = (await status()).kafkaEnabled as boolean;
   if (!kafka && process.env.REQUIRE_KAFKA === 'true') check('Kafka is enabled on the server', false);
 

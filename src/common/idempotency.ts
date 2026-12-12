@@ -31,3 +31,15 @@ export async function claimIdempotencyKey(c: PoolClient, key: string, requestHas
 export async function saveIdempotentResponse(c: PoolClient, key: string, response: unknown) {
   await c.query(`UPDATE idempotency_keys SET response = $2 WHERE key = $1`, [key, response]);
 }
+
+/**
+ * A retry can arrive after its idempotency record was cleaned up. The unique key on the
+ * transaction / payout still stops the second execution; report that as 409 instead of 500.
+ */
+export function rethrowExpiredKey(err: unknown): never {
+  const e = err as { code?: string; constraint?: string };
+  if (e?.code === '23505' && /idempotency_key/.test(e.constraint ?? '')) {
+    throw new ConflictException('this Idempotency-Key was already used and its stored response has expired');
+  }
+  throw err;
+}

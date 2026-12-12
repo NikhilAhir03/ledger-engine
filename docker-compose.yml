@@ -75,6 +75,7 @@ services:
     environment:
       DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger
       KAFKA_BROKERS: kafka:29092
+      API_KEYS: ${API_KEYS:-}
       PAYOUT_MAX_ATTEMPTS: ${PAYOUT_MAX_ATTEMPTS:-5}
       PAYOUT_BACKOFF_BASE_MS: ${PAYOUT_BACKOFF_BASE_MS:-1000}
     ports:

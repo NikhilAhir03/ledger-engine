@@ -33,6 +33,8 @@ Built with **NestJS, TypeScript, PostgreSQL and Kafka**.
 | Bank failures during payouts | Saga with retries (exponential backoff + jitter), compensation and a dead-letter topic |
 | Duplicate or out-of-order events | Consumers dedupe on event id inside the same transaction as their updates; projections only add, so order does not matter |
 | Process crash at any point | Every step is a database transaction or an idempotent retry; verified by killing the API with `kill -9` under load |
+| Unauthenticated access | API keys (`API_KEYS`), compared in constant time; health checks and metrics stay open |
+| Tables growing forever | Hourly cleanup of expired idempotency keys and old published events; a retry after expiry gets 409, never a second execution |
 | Float rounding | Money is stored as `BIGINT` minor units (paise) |
 
 The tests below run in CI on every push, against real Postgres and a real Kafka-compatible broker.
@@ -54,6 +56,7 @@ In a second terminal:
 npm run race-test         # 600 concurrent requests: no double spend, retries deduplicated
 npm run payout-test       # payout saga: success, flaky bank, rejection, bank down, lost response
 npm run projection-test   # read models through Kafka, redelivery, rebuild
+npm run maintenance-test  # retention cleanup, late retries are refused
 npm run load-test         # throughput and latency, then consistency checks
 ```
 
@@ -101,6 +104,31 @@ curl localhost:3000/payouts/<payoutId>
 | GET | `/read/status` | Read-side lag and a consistency check against the ledger |
 | GET | `/health/live`, `/health/ready` | Liveness, and readiness (database reachable) |
 | GET | `/metrics` | Prometheus metrics |
+
+## Authentication
+
+Set `API_KEYS` to a comma-separated list of keys to switch authentication on. Clients then send
+`Authorization: Bearer <key>` (or `X-API-Key: <key>`); everything else gets `401`.
+`/health/*` and `/metrics` stay open for the orchestrator and Prometheus.
+Without `API_KEYS` the API is open, which keeps local development simple.
+
+```bash
+API_KEYS=my-secret-key npm run start:dev
+API_KEY=my-secret-key npm run test:e2e      # the test scripts send the key from API_KEY
+```
+
+This is one shared secret per client. There are no per-user permissions: every valid key may use every account.
+
+## Data retention
+
+A background job runs every hour (`MAINTENANCE_INTERVAL_MS`) and deletes:
+
+- idempotency keys older than `IDEMPOTENCY_RETENTION_HOURS` (default 24);
+- published outbox events older than `OUTBOX_RETENTION_DAYS` (default 7), except `ledger.posted`.
+
+`ledger.posted` rows are the event log the read models are rebuilt from, so they are kept; they grow with the ledger itself.
+A retry that arrives after its idempotency key expired is refused with `409`: the unique key on the transaction
+or payout still prevents a second execution.
 
 ## Events
 
@@ -237,9 +265,9 @@ CI checks that Prometheus scrapes the API and that every query used by the dashb
 - **Orchestrated saga instead of choreography.** One worker owns the payout state, which makes retries, timeouts and compensation explicit and testable.
 - **Check the bank before compensating.** After a transient failure the bank may have paid; refunding blindly would lose money. The remaining gap is a request that is still in flight at the bank when the status is checked; a real integration needs the bank to expire or cancel it.
 - **Read models in the same database, in separate tables.** Enough to show the pattern; in production they would move to their own store.
-- **Rebuild replays the outbox table.** That assumes outbox rows are kept. With outbox pruning, the rebuild would read the Kafka topic from the first offset instead.
+- **Rebuild replays the `ledger.posted` rows of the outbox table.** That is why the cleanup job never deletes them.
 
-Not in scope: authentication, multi-currency conversion, a real bank integration, pruning of old outbox and idempotency rows.
+Not in scope: per-user permissions, currency conversion (accounts of different currencies never mix), a real bank integration.
 
 ## Roadmap
 
@@ -252,4 +280,5 @@ Not in scope: authentication, multi-currency conversion, a real bank integration
 - [ ] Distributed tracing across the outbox and Kafka
 - [x] Load test and crash-recovery test (`kill -9` under load)
 - [x] Container image, tested in CI
+- [x] API-key authentication and retention cleanup
 - [ ] Infrastructure as code for a cloud deployment

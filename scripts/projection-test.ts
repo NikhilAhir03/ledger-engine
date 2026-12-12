@@ -13,19 +13,9 @@ import 'reflect-metadata';
 import { randomUUID } from 'crypto';
 import { DbService } from '../src/db/db.service';
 import { ProjectionService } from '../src/projections/projection.service';
+import { call, get } from './lib/api';
 
-const BASE = process.env.BASE_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
 const WORLD = '00000000-0000-4000-8000-000000000001';
-
-async function call(method: string, path: string, body?: unknown, key?: string) {
-  const res = await fetch(BASE + path, {
-    method,
-    headers: { 'content-type': 'application/json', ...(key ? { 'idempotency-key': key } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, body: await res.json() };
-}
-const get = async (path: string) => (await call('GET', path)).body;
 
 let failures = 0;
 function check(name: string, ok: boolean, detail?: unknown) {
