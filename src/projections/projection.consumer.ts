@@ -2,6 +2,7 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { Consumer, KafkaMessage } from 'kafkajs';
 import { EVENTS_TOPIC, KafkaService } from '../kafka/kafka.service';
 import { projectionEventsTotal } from '../observability/metrics';
+import { SpanKind, endSpans, startSpanFrom } from '../observability/trace';
 import { LedgerEvent, ProjectionService } from './projection.service';
 
 const CHUNK = 500; // events per database transaction
@@ -64,10 +65,20 @@ export class ProjectionConsumer implements OnModuleInit, OnModuleDestroy {
    */
   private async handle(messages: KafkaMessage[]) {
     const events: LedgerEvent[] = [];
+    const spans = [];
     for (const message of messages) {
       const event = this.parse(message);
       if (event) {
         events.push(event);
+        // Continue the trace that the outbox relay put into the message headers.
+        const traceparent = message.headers?.traceparent?.toString();
+        if (traceparent) {
+          spans.push(startSpanFrom({ traceparent }, 'projection apply', SpanKind.CONSUMER, {
+            'messaging.system': 'kafka',
+            'ledger.event_type': event.type,
+            'ledger.event_id': event.eventId,
+          }));
+        }
       } else {
         // A message that can never be parsed must not block the partition forever.
         this.stats.invalid++;
@@ -75,7 +86,14 @@ export class ProjectionConsumer implements OnModuleInit, OnModuleDestroy {
         this.log.error(`skipping invalid message at offset ${message.offset}`);
       }
     }
-    const counts = await this.projection.applyBatch(events);
+    let counts;
+    try {
+      counts = await this.projection.applyBatch(events);
+      endSpans(spans);
+    } catch (err) {
+      endSpans(spans, err);
+      throw err;
+    }
     for (const result of ['applied', 'duplicate', 'ignored'] as const) {
       this.stats[result] += counts[result];
       projectionEventsTotal.inc({ result }, counts[result]);

@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { PoolClient } from 'pg';
 import { EVENTS_TOPIC } from '../kafka/kafka.service';
+import { currentTraceCarrier } from '../observability/trace';
 
 export const WORLD_ACCOUNT_ID = '00000000-0000-4000-8000-000000000001';
 export const PAYOUT_CLEARING_ACCOUNT_ID = '00000000-0000-4000-8000-000000000002';
@@ -88,9 +89,9 @@ export class LedgerService {
 
   async emit(c: PoolClient, e: OutboxEvent) {
     await c.query(
-      `INSERT INTO outbox (aggregate_type, aggregate_id, event_type, payload, topic)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [e.aggregateType, e.aggregateId, e.eventType, e.payload, e.topic ?? EVENTS_TOPIC],
+      `INSERT INTO outbox (aggregate_type, aggregate_id, event_type, payload, topic, trace_context)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [e.aggregateType, e.aggregateId, e.eventType, e.payload, e.topic ?? EVENTS_TOPIC, currentTraceCarrier()],
     );
   }
 }

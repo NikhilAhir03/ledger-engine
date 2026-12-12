@@ -1,11 +1,17 @@
-import { Controller, Get, Header, ServiceUnavailableException } from '@nestjs/common';
+import { Controller, Get, Header, OnApplicationShutdown, ServiceUnavailableException } from '@nestjs/common';
 import { register } from 'prom-client';
 import { DbService } from '../db/db.service';
+import { shutdownTracing } from '../tracing';
 import { outboxOldestAge, outboxUnpublished, payoutsInFlight, pgPoolConnections } from './metrics';
 
 @Controller()
-export class OpsController {
+export class OpsController implements OnApplicationShutdown {
   constructor(private readonly db: DbService) {}
+
+  /** Send the spans that are still buffered before the process exits. */
+  onApplicationShutdown() {
+    return shutdownTracing();
+  }
 
   /** Liveness: the process is up. */
   @Get('health/live')

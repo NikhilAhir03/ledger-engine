@@ -41,7 +41,7 @@ The tests below run in CI on every push, against real Postgres and a real Kafka-
 
 ## Run it
 
-Requirements: Node.js 20+, Docker.
+Requirements: Node.js 22.15 or newer, Docker.
 
 ```bash
 docker compose up -d --wait   # Postgres 16 + Redpanda (Kafka API)
@@ -255,6 +255,33 @@ npm run observability-check     # verifies the whole chain below
 Request counters are incremented after the database transaction commits, so a rolled-back request is never counted.
 CI checks that Prometheus scrapes the API and that every query used by the dashboard returns data.
 
+## Distributed tracing
+
+A request does not end when the HTTP response is sent: its events travel through the outbox and Kafka to the
+consumer, and a payout is finished later by the worker. OpenTelemetry tracing follows all of it in **one trace**:
+
+```
+POST /payouts ─ SQL statements                                   (API request)
+  ├─ outbox publish ─ projection apply                           (relay → Kafka → consumer)
+  └─ payout attempt ─ SQL statements                             (worker, later)
+       └─ outbox publish ─ projection apply
+```
+
+How the trace survives the asynchronous hops:
+
+- the trace context of the request is stored with each outbox row and with the payout row;
+- the relay continues it and puts it into the Kafka message headers; the consumer picks it up from there;
+- the payout worker continues the trace of the request that created the payout, for every attempt.
+
+```bash
+docker compose --profile observability up -d --wait
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 npm run start:dev
+npm run tracing-check          # sends a transfer and a payout, then verifies their traces in Jaeger
+```
+
+Jaeger UI: http://localhost:16686. Tracing is off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set; sampling uses the
+standard `OTEL_TRACES_SAMPLER` variables (CI samples 1 % plus every request that arrives with a sampled `traceparent`).
+
 ## Design decisions
 
 - **Pessimistic row locks instead of SERIALIZABLE with retries.** Simpler to reason about; the cost is lower throughput on one very hot account (measured by the load test).
@@ -277,7 +304,7 @@ Not in scope: per-user permissions, currency conversion (accounts of different c
 - [x] Payout saga: leases, backoff, compensation, dead-letter topic
 - [x] Read models from Kafka events: idempotent consumer, rebuild
 - [x] Observability: Prometheus metrics, health checks, Grafana dashboard
-- [ ] Distributed tracing across the outbox and Kafka
+- [x] Distributed tracing across the outbox, Kafka and the payout worker
 - [x] Load test and crash-recovery test (`kill -9` under load)
 - [x] Container image, tested in CI
 - [x] API-key authentication and retention cleanup

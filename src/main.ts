@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import './tracing'; // must stay before every other import, see tracing.ts
 import 'reflect-metadata';
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';

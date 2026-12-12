@@ -3,6 +3,7 @@ import { Partitioners, Producer } from 'kafkajs';
 import { DbService } from '../db/db.service';
 import { KafkaService } from '../kafka/kafka.service';
 import { outboxPublishedTotal } from '../observability/metrics';
+import { SpanKind, carrierOf, endSpans, startSpanFrom } from '../observability/trace';
 
 /**
  * Polls the outbox table and publishes events to Kafka (at-least-once delivery).
@@ -71,7 +72,7 @@ export class OutboxRelay implements OnModuleInit, OnModuleDestroy {
   private publishBatch(): Promise<number> {
     return this.db.tx(async (c) => {
       const { rows } = await c.query(
-        `SELECT id, topic, aggregate_id, event_type, payload, created_at FROM outbox
+        `SELECT id, topic, aggregate_id, event_type, payload, created_at, trace_context FROM outbox
           WHERE published_at IS NULL ORDER BY id LIMIT ${BATCH_SIZE}
           FOR UPDATE SKIP LOCKED`,
       );
@@ -80,16 +81,34 @@ export class OutboxRelay implements OnModuleInit, OnModuleDestroy {
       const byTopic = new Map<string, typeof rows>();
       for (const r of rows) byTopic.set(r.topic, [...(byTopic.get(r.topic) ?? []), r]);
 
-      await this.producer!.sendBatch({
-        topicMessages: [...byTopic].map(([topic, msgs]) => ({
-          topic,
-          messages: msgs.map((r) => ({
-            key: r.aggregate_id,
-            value: JSON.stringify({ eventId: String(r.id), type: r.event_type, occurredAt: r.created_at, data: r.payload }),
-            headers: { 'event-type': r.event_type },
+      // One span per event that belongs to a trace; its context travels in the Kafka headers.
+      const spans = rows.map((r) =>
+        startSpanFrom(r.trace_context, 'outbox publish', SpanKind.PRODUCER, {
+          'messaging.system': 'kafka',
+          'messaging.destination.name': r.topic,
+          'ledger.event_type': r.event_type,
+        }),
+      );
+      const spanOf = new Map(rows.map((r, i) => [r, spans[i]]));
+      try {
+        await this.producer!.sendBatch({
+          topicMessages: [...byTopic].map(([topic, msgs]) => ({
+            topic,
+            messages: msgs.map((r) => {
+              const span = spanOf.get(r);
+              return {
+                key: r.aggregate_id,
+                value: JSON.stringify({ eventId: String(r.id), type: r.event_type, occurredAt: r.created_at, data: r.payload }),
+                headers: { 'event-type': r.event_type, ...(span ? carrierOf(span) : {}) },
+              };
+            }),
           })),
-        })),
-      });
+        });
+        endSpans(spans);
+      } catch (err) {
+        endSpans(spans, err);
+        throw err;
+      }
       await c.query(`UPDATE outbox SET published_at = now() WHERE id = ANY($1::bigint[])`, [rows.map((r) => r.id)]);
       for (const [topic, msgs] of byTopic) outboxPublishedTotal.inc({ topic }, msgs.length);
       return rows.length;

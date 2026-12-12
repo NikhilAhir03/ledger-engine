@@ -17,12 +17,19 @@
     "load-test": "ts-node scripts/load-test.ts",
     "rebuild-read-model": "ts-node scripts/rebuild-read-model.ts",
     "observability-check": "ts-node scripts/observability-check.ts",
+    "tracing-check": "ts-node scripts/tracing-check.ts",
     "test:e2e": "npm run race-test && npm run payout-test && npm run projection-test && npm run maintenance-test"
   },
   "dependencies": {
     "@nestjs/common": "^10.4.0",
     "@nestjs/core": "^10.4.0",
     "@nestjs/platform-express": "^10.4.0",
+    "@opentelemetry/api": "^1.10.0",
+    "@opentelemetry/exporter-trace-otlp-http": "^0.302.0",
+    "@opentelemetry/instrumentation-express": "^0.74.1",
+    "@opentelemetry/instrumentation-http": "^0.302.0",
+    "@opentelemetry/instrumentation-pg": "^0.79.1",
+    "@opentelemetry/sdk-node": "^0.302.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
     "dotenv": "^16.6.1",
@@ -34,13 +41,13 @@
   },
   "devDependencies": {
     "@types/autocannon": "^7.12.7",
-    "@types/node": "^20.14.0",
+    "@types/node": "^22.20.8",
     "@types/pg": "^8.11.6",
     "autocannon": "^7.15.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.5.0"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.15"
   }
 }

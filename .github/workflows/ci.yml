@@ -12,14 +12,19 @@ jobs:
       PAYOUT_MAX_ATTEMPTS: "4"
       PAYOUT_BACKOFF_BASE_MS: "100"
       REQUIRE_KAFKA: "true"
+      # Tracing: 1% of ordinary requests, plus every request that arrives with a sampled traceparent.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://localhost:4318
+      OTEL_BSP_SCHEDULE_DELAY: "1000"
+      OTEL_TRACES_SAMPLER: parentbased_traceidratio
+      OTEL_TRACES_SAMPLER_ARG: "0.01"
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
-      - name: Start Postgres, Kafka, Prometheus and Grafana (same compose file developers use)
+      - name: Start Postgres, Kafka, Prometheus, Grafana and Jaeger (same compose file developers use)
         run: docker compose --profile observability up -d --wait
 
       - run: npm ci
@@ -53,6 +58,9 @@ jobs:
       - name: Metrics, Prometheus scrape and every Grafana dashboard query
         run: npm run observability-check
 
+      - name: One trace covers HTTP, SQL, outbox, Kafka and the consumer
+        run: npm run tracing-check
+
       - name: Load test (results are in the job summary)
         run: npm run load-test
         env:
@@ -83,7 +91,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - name: Build the image and run the API in a container

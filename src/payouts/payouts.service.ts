@@ -3,6 +3,7 @@ import { claimIdempotencyKey, hashRequest, rethrowExpiredKey, saveIdempotentResp
 import { DbService } from '../db/db.service';
 import { LedgerService, PAYOUT_CLEARING_ACCOUNT_ID } from '../ledger/ledger.service';
 import { payoutsCreatedTotal } from '../observability/metrics';
+import { currentTraceCarrier } from '../observability/trace';
 
 export interface PayoutInput {
   accountId: string;
@@ -29,9 +30,9 @@ export class PayoutsService {
 
       const currency = input.currency.toUpperCase();
       const { rows: [payout] } = await c.query(
-        `INSERT INTO payouts (idempotency_key, account_id, amount, currency, destination, status)
-         VALUES ($1, $2, $3, $4, $5, 'RESERVED') RETURNING ${PAYOUT_COLUMNS}`,
-        [idempotencyKey, input.accountId, input.amount, currency, input.destination],
+        `INSERT INTO payouts (idempotency_key, account_id, amount, currency, destination, status, trace_context)
+         VALUES ($1, $2, $3, $4, $5, 'RESERVED', $6) RETURNING ${PAYOUT_COLUMNS}`,
+        [idempotencyKey, input.accountId, input.amount, currency, input.destination, currentTraceCarrier()],
       );
       await this.ledger.post(c, {
         fromAccountId: input.accountId,

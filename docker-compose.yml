@@ -65,6 +65,17 @@ services:
       timeout: 3s
       retries: 30
 
+  # Trace viewer (UI on http://localhost:16686). The API sends traces to it when started with
+  # OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+  jaeger:
+    image: jaegertracing/all-in-one:1.60
+    profiles: ["observability"]
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+      - "4318:4318"
+
   # Optional: run the API itself in Docker instead of `npm run start:dev`:
   #   docker compose --profile app up -d --build --wait
   app:
@@ -76,6 +87,7 @@ services:
       DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger
       KAFKA_BROKERS: kafka:29092
       API_KEYS: ${API_KEYS:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       PAYOUT_MAX_ATTEMPTS: ${PAYOUT_MAX_ATTEMPTS:-5}
       PAYOUT_BACKOFF_BASE_MS: ${PAYOUT_BACKOFF_BASE_MS:-1000}
     ports:

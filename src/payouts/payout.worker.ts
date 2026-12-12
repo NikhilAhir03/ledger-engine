@@ -4,6 +4,7 @@ import { DbService } from '../db/db.service';
 import { DLQ_TOPIC } from '../kafka/kafka.service';
 import { LedgerService, PAYOUT_CLEARING_ACCOUNT_ID, WORLD_ACCOUNT_ID } from '../ledger/ledger.service';
 import { bankCallsTotal, payoutsFinalizedTotal } from '../observability/metrics';
+import { TraceCarrier, withSpanFrom } from '../observability/trace';
 import { BANK_CLIENT, BankClient, PermanentBankError, TransientBankError } from './bank.client';
 import { PAYOUT_COLUMNS } from './payouts.service';
 
@@ -14,6 +15,7 @@ interface ClaimedPayout {
   currency: string;
   destination: string;
   attempts: number;
+  trace_context: TraceCarrier | null;
 }
 
 /**
@@ -74,10 +76,15 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
                    AND (locked_until IS NULL OR locked_until < now())
                  ORDER BY next_attempt_at LIMIT 20
                  FOR UPDATE SKIP LOCKED)
-        RETURNING id, account_id, amount::text AS amount, currency, destination, attempts`,
+        RETURNING id, account_id, amount::text AS amount, currency, destination, attempts, trace_context`,
         [this.leaseSeconds],
       );
-      const results = await Promise.allSettled(rows.map((p: ClaimedPayout) => this.process(p)));
+      // Each attempt continues the trace of the request that created the payout.
+      const results = await Promise.allSettled(
+        rows.map((p: ClaimedPayout) =>
+          withSpanFrom(p.trace_context, 'payout attempt', { 'payout.id': p.id, 'payout.attempt': p.attempts }, () => this.process(p)),
+        ),
+      );
       for (const r of results) {
         // The payout stays RESERVED; it is retried when its lease expires.
         if (r.status === 'rejected') this.log.error(`payout processing failed: ${(r.reason as Error).message}`);
