@@ -4,10 +4,12 @@ import { EVENTS_TOPIC, KafkaService } from '../kafka/kafka.service';
 import { projectionEventsTotal } from '../observability/metrics';
 import { LedgerEvent, ProjectionService } from './projection.service';
 
+const CHUNK = 500; // events per database transaction
+
 /**
  * Kafka consumer that feeds the read models.
- * The offset is committed only after the handler returns, so a crash re-delivers the
- * message (at-least-once) and ProjectionService deduplicates it.
+ * Offsets are committed only after a batch was applied, so a crash re-delivers messages
+ * (at-least-once) and ProjectionService deduplicates them.
  */
 @Injectable()
 export class ProjectionConsumer implements OnModuleInit, OnModuleDestroy {
@@ -31,11 +33,23 @@ export class ProjectionConsumer implements OnModuleInit, OnModuleDestroy {
 
   private async start() {
     await this.kafka.ensureTopics();
-    const consumer = this.kafka.client.consumer({ groupId: 'ledger-account-projection' });
+    const sessionTimeout = this.kafka.sessionTimeoutMs;
+    const consumer = this.kafka.client.consumer({
+      groupId: 'ledger-account-projection',
+      sessionTimeout,
+      heartbeatInterval: Math.floor(sessionTimeout / 3),
+    });
     try {
       await consumer.connect();
       await consumer.subscribe({ topic: EVENTS_TOPIC, fromBeginning: true });
-      await consumer.run({ eachMessage: ({ message }) => this.handle(message) });
+      await consumer.run({
+        eachBatch: async ({ batch, heartbeat }) => {
+          for (let i = 0; i < batch.messages.length; i += CHUNK) {
+            await this.handle(batch.messages.slice(i, i + CHUNK));
+            await heartbeat();
+          }
+        },
+      });
     } catch (err) {
       await consumer.disconnect().catch(() => undefined);
       throw err;
@@ -43,19 +57,29 @@ export class ProjectionConsumer implements OnModuleInit, OnModuleDestroy {
     this.consumer = consumer;
   }
 
-  private async handle(message: KafkaMessage) {
-    const event = this.parse(message);
-    if (!event) {
-      // A message that can never be parsed must not block the partition forever.
-      this.stats.invalid++;
-      projectionEventsTotal.inc({ result: 'invalid' });
-      this.log.error(`skipping invalid message at offset ${message.offset}`);
-      return;
+  /**
+   * Applies a chunk of messages in one database transaction. If this throws (e.g. database
+   * down), kafkajs delivers the whole batch again; chunks that already committed are
+   * recognised as duplicates, so nothing is lost and nothing is applied twice.
+   */
+  private async handle(messages: KafkaMessage[]) {
+    const events: LedgerEvent[] = [];
+    for (const message of messages) {
+      const event = this.parse(message);
+      if (event) {
+        events.push(event);
+      } else {
+        // A message that can never be parsed must not block the partition forever.
+        this.stats.invalid++;
+        projectionEventsTotal.inc({ result: 'invalid' });
+        this.log.error(`skipping invalid message at offset ${message.offset}`);
+      }
     }
-    // If this throws (e.g. database down), kafkajs retries the same message: nothing is lost.
-    const result = await this.projection.apply(event);
-    this.stats[result]++;
-    projectionEventsTotal.inc({ result });
+    const counts = await this.projection.applyBatch(events);
+    for (const result of ['applied', 'duplicate', 'ignored'] as const) {
+      this.stats[result] += counts[result];
+      projectionEventsTotal.inc({ result }, counts[result]);
+    }
   }
 
   private parse(message: KafkaMessage): LedgerEvent | undefined {

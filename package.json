@@ -12,6 +12,8 @@
     "race-test": "ts-node scripts/race-test.ts",
     "payout-test": "ts-node scripts/payout-test.ts",
     "projection-test": "ts-node scripts/projection-test.ts",
+    "crash-test": "ts-node scripts/crash-test.ts",
+    "load-test": "ts-node scripts/load-test.ts",
     "rebuild-read-model": "ts-node scripts/rebuild-read-model.ts",
     "observability-check": "ts-node scripts/observability-check.ts",
     "test:e2e": "npm run race-test && npm run payout-test && npm run projection-test"
@@ -30,8 +32,10 @@
     "rxjs": "^7.8.1"
   },
   "devDependencies": {
+    "@types/autocannon": "^7.12.7",
     "@types/node": "^20.14.0",
     "@types/pg": "^8.11.6",
+    "autocannon": "^7.15.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.5.0"
   },

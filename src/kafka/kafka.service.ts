@@ -17,6 +17,8 @@ export class KafkaService {
     brokers: (process.env.KAFKA_BROKERS ?? 'localhost:9092').split(','),
     logLevel: logLevel.ERROR,
   });
+  /** How long the group waits for a dead consumer before giving its partitions to another one. */
+  readonly sessionTimeoutMs = Number(process.env.KAFKA_SESSION_TIMEOUT_MS ?? 30_000);
   private topicsReady?: Promise<void>;
 
   /** Creates the topics once (no-op if they already exist). */

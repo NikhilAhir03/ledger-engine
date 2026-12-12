@@ -74,8 +74,21 @@ async function main() {
   }
   check('exhausted payout carries the reason', /retries exhausted/.test(payouts[3].failure_reason ?? ''), payouts[3]);
 
+  // Regression: concurrent payouts of ONE account used to deadlock on the account row.
+  const burst = await Promise.all(Array.from({ length: 20 }, () =>
+    call('POST', '/payouts', { accountId: alice.id, amount: 10, currency: 'INR', destination: 'upi:alice@okbank' }, randomUUID())));
+  check('20 concurrent payouts of one account are all accepted', burst.every((r) => r.status === 202), burst.map((r) => r.status));
+  const burstDeadline = Date.now() + 60_000;
+  let burstDone = false;
+  while (!burstDone && Date.now() < burstDeadline) {
+    const states = await Promise.all(burst.map(async (r) => (await call('GET', `/payouts/${r.body.id}`)).body.status));
+    burstDone = states.every((s) => s === 'SETTLED');
+    if (!burstDone) await new Promise((r) => setTimeout(r, 200));
+  }
+  check('all 20 concurrent payouts settled', burstDone);
+
   const final = (await call('GET', `/accounts/${alice.id}`)).body.balance;
-  check('alice = 10000 - settled (1000 + 2000 + 700) = 6300', final === '6300', final);
+  check('alice = 10000 - settled (1000 + 2000 + 700) - burst (20 x 10) = 6100', final === '6100', final);
   // Every payout of this test is finished, so none of its money may still sit in clearing.
   const stuck = (await call('GET', `/accounts/${CLEARING}/entries`)).body
     .filter((e: any) => created.some((p) => String(e.reference).includes(p.id)))

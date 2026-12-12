@@ -51,8 +51,19 @@ jobs:
       - name: Metrics, Prometheus scrape and every Grafana dashboard query
         run: npm run observability-check
 
+      - name: Load test (results are in the job summary)
+        run: npm run load-test
+        env:
+          LOAD_DURATION_S: "10"
+
+      - name: Crash-recovery test (kill -9 under load, three times)
+        run: |
+          pkill -f "node dist/main.js"
+          npm run crash-test
+
       - name: Logs on failure
         if: failure()
         run: |
           tail -n 200 app.log || true
+          tail -n 200 /tmp/ledger-crash-test-server.log || true
           docker compose --profile observability logs --tail 100

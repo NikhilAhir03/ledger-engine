@@ -37,9 +37,13 @@ export class LedgerService {
     const currency = p.currency.toUpperCase();
 
     // Lock both accounts in id order -> no deadlocks between opposite transfers.
+    // FOR NO KEY UPDATE (not FOR UPDATE): we only change the balance, and this mode does not
+    // conflict with the FOR KEY SHARE locks that foreign-key checks take on the account row.
+    // With FOR UPDATE, two concurrent payouts of one account deadlock: each inserts its payout
+    // row (key-share lock on the account) and then waits for the other to release it.
     const { rows: accounts } = await c.query(
       `SELECT id, currency, balance, allow_negative FROM accounts
-        WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`,
+        WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE`,
       [[p.fromAccountId, p.toAccountId]],
     );
     const from = accounts.find((a) => a.id === p.fromAccountId);

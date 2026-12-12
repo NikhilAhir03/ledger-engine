@@ -14,6 +14,8 @@ import { outboxPublishedTotal } from '../observability/metrics';
  *   row twice at the same time. Ordering is then only guaranteed within one batch, which
  *   is why the projections in this project are order-independent.
  */
+const BATCH_SIZE = 500;
+
 @Injectable()
 export class OutboxRelay implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(OutboxRelay.name);
@@ -53,37 +55,45 @@ export class OutboxRelay implements OnModuleInit, OnModuleDestroy {
   private async tick() {
     this.running = true;
     try {
-      const published = await this.db.tx(async (c) => {
-        const { rows } = await c.query(
-          `SELECT id, topic, aggregate_id, event_type, payload, created_at FROM outbox
-            WHERE published_at IS NULL ORDER BY id LIMIT 200
-            FOR UPDATE SKIP LOCKED`,
-        );
-        if (rows.length === 0) return undefined;
-
-        const byTopic = new Map<string, typeof rows>();
-        for (const r of rows) byTopic.set(r.topic, [...(byTopic.get(r.topic) ?? []), r]);
-
-        await this.producer!.sendBatch({
-          topicMessages: [...byTopic].map(([topic, msgs]) => ({
-            topic,
-            messages: msgs.map((r) => ({
-              key: r.aggregate_id,
-              value: JSON.stringify({ eventId: String(r.id), type: r.event_type, occurredAt: r.created_at, data: r.payload }),
-              headers: { 'event-type': r.event_type },
-            })),
-          })),
-        });
-        await c.query(`UPDATE outbox SET published_at = now() WHERE id = ANY($1::bigint[])`, [rows.map((r) => r.id)]);
-        return [...byTopic].map(([topic, msgs]) => ({ topic, count: msgs.length }));
-      });
-      for (const { topic, count } of published || []) outboxPublishedTotal.inc({ topic }, count);
+      // Keep going while full batches come back, so a backlog drains at full speed.
+      while (!this.stopped && (await this.publishBatch()) === BATCH_SIZE) {
+        /* next batch */
+      }
     } catch (err) {
       // Nothing was marked published, so the same rows are retried on the next tick.
       this.log.error(`relay tick failed: ${(err as Error).message}`);
     } finally {
       this.running = false;
     }
+  }
+
+  /** Publishes up to BATCH_SIZE events and returns how many it published. */
+  private publishBatch(): Promise<number> {
+    return this.db.tx(async (c) => {
+      const { rows } = await c.query(
+        `SELECT id, topic, aggregate_id, event_type, payload, created_at FROM outbox
+          WHERE published_at IS NULL ORDER BY id LIMIT ${BATCH_SIZE}
+          FOR UPDATE SKIP LOCKED`,
+      );
+      if (rows.length === 0) return 0;
+
+      const byTopic = new Map<string, typeof rows>();
+      for (const r of rows) byTopic.set(r.topic, [...(byTopic.get(r.topic) ?? []), r]);
+
+      await this.producer!.sendBatch({
+        topicMessages: [...byTopic].map(([topic, msgs]) => ({
+          topic,
+          messages: msgs.map((r) => ({
+            key: r.aggregate_id,
+            value: JSON.stringify({ eventId: String(r.id), type: r.event_type, occurredAt: r.created_at, data: r.payload }),
+            headers: { 'event-type': r.event_type },
+          })),
+        })),
+      });
+      await c.query(`UPDATE outbox SET published_at = now() WHERE id = ANY($1::bigint[])`, [rows.map((r) => r.id)]);
+      for (const [topic, msgs] of byTopic) outboxPublishedTotal.inc({ topic }, msgs.length);
+      return rows.length;
+    });
   }
 
   async onModuleDestroy() {

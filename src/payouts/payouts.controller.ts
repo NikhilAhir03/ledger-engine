@@ -30,14 +30,10 @@ export class PayoutsController {
     return this.payouts.get(id);
   }
 
-  /** Debug view of what the fake bank actually paid (to prove no double payouts). */
+  /** Debug view of what the simulated bank saw for a payout (used by the tests to prove no double payment). */
   @Get('fake-bank/payments/:payoutId')
   fakeBankPayment(@Param('payoutId', ParseUUIDPipe) payoutId: string) {
     if (!(this.bank instanceof FakeBankClient)) throw new BadRequestException('fake bank not in use');
-    return {
-      paid: this.bank.payments.has(payoutId),
-      calls: this.bank.callCount(payoutId),
-      timesPaid: this.bank.payments.has(payoutId) ? 1 : 0,
-    };
+    return this.bank.inspect(payoutId);
   }
 }

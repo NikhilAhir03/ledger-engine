@@ -10,7 +10,7 @@ Built with **NestJS, TypeScript, PostgreSQL and Kafka**.
  client ─ POST /transfers ─▶ NestJS API                                  GET /read/accounts/:id/summary
           POST /payouts        │ one Postgres transaction:                GET /read/accounts/:id/daily
           (Idempotency-Key)    │   claim idempotency key                          ▲
-                               │   lock accounts (ordered, FOR UPDATE)            │
+                               │   lock accounts (in id order)                    │
                                │   insert transaction + 2 entries         read models (rm_* tables)
                                │   update balances                                ▲
                                │   insert outbox events                           │ idempotent, order-independent
@@ -24,7 +24,7 @@ Built with **NestJS, TypeScript, PostgreSQL and Kafka**.
 
 | Problem | How it is handled |
 |---|---|
-| Double spend under concurrency | Row locks with `SELECT ... FOR UPDATE`, always taken in account-id order (no deadlocks) |
+| Double spend under concurrency | Row locks (`SELECT ... FOR NO KEY UPDATE`), always taken in account-id order (no deadlocks) |
 | Overdraft | Checked in code **and** enforced by a `CHECK` constraint |
 | Unbalanced books | Deferred constraint trigger: the entries of every transaction must sum to 0 at commit |
 | Client retries / double clicks | `Idempotency-Key` header: the stored response is replayed, the same key with a different body is rejected (422) |
@@ -32,6 +32,7 @@ Built with **NestJS, TypeScript, PostgreSQL and Kafka**.
 | Kafka outage | The API does not depend on Kafka. Events wait in the outbox and are published when the broker is back |
 | Bank failures during payouts | Saga with retries (exponential backoff + jitter), compensation and a dead-letter topic |
 | Duplicate or out-of-order events | Consumers dedupe on event id inside the same transaction as their updates; projections only add, so order does not matter |
+| Process crash at any point | Every step is a database transaction or an idempotent retry; verified by killing the API with `kill -9` under load |
 | Float rounding | Money is stored as `BIGINT` minor units (paise) |
 
 The tests below run in CI on every push, against real Postgres and a real Kafka-compatible broker.
@@ -53,6 +54,13 @@ In a second terminal:
 npm run race-test         # 600 concurrent requests: no double spend, retries deduplicated
 npm run payout-test       # payout saga: success, flaky bank, rejection, bank down, lost response
 npm run projection-test   # read models through Kafka, redelivery, rebuild
+npm run load-test         # throughput and latency, then consistency checks
+```
+
+The crash test starts and kills the API itself, so stop `npm run start:dev` first:
+
+```bash
+npm run build && npm run crash-test
 ```
 
 No `.env` file is needed: the defaults match `docker-compose.yml`. To change something, copy `.env.example` to `.env`.
@@ -143,6 +151,24 @@ The bank is behind the `BankClient` interface. `FakeBankClient` simulates all of
 
 `projection-test` proves the first three: it publishes every event a second time and expects an identical read model, then rebuilds and expects it again.
 
+## Crash recovery
+
+`npm run crash-test` runs 10 transfer clients and 4 payout clients against the API and kills it with `SIGKILL`
+three times: in the middle of database transactions, bank calls and Kafka batches. Clients behave like real ones:
+they repeat a request with the same `Idempotency-Key` until they get an answer. After the last restart the test checks:
+
+| Check | Why it holds |
+|---|---|
+| Every acknowledged transfer and payout exists exactly once | A request is one database transaction; a retry with the same key replays the stored answer |
+| Balances are exact: `payer = funding - transfers - settled payouts` | Nothing was lost and nothing was applied twice |
+| No payout is stuck | A payout claimed by a killed worker is picked up again when its lease expires |
+| A settled payout was paid by the bank exactly once; a reversed payout was never paid | The bank call is idempotent on the payout id, and the bank is asked before a refund |
+| No event was lost and the read model equals the ledger | A batch the relay sent but could not mark is sent again; the consumer skips the duplicates |
+
+This test found a real bug during development: two concurrent payouts of the same account deadlocked,
+because the account row was locked with `FOR UPDATE` after the payout insert had taken a key-share lock on it.
+The fix (`FOR NO KEY UPDATE`) and a regression test are in the repository.
+
 ## Observability
 
 ```bash
@@ -164,12 +190,14 @@ npm run observability-check     # verifies the whole chain below
 | `projection_events_total{result}` | Read-model consumer throughput and skipped duplicates |
 | `pg_pool_connections{state}` | Pool saturation (`waiting` > 0 means requests queue for a connection) |
 
-Counters are incremented after the database transaction commits, so a rolled-back request is never counted.
+Request counters are incremented after the database transaction commits, so a rolled-back request is never counted.
 CI checks that Prometheus scrapes the API and that every query used by the dashboard returns data.
 
 ## Design decisions
 
-- **Pessimistic row locks instead of SERIALIZABLE with retries.** Simpler to reason about; the cost is lower throughput on one very hot account.
+- **Pessimistic row locks instead of SERIALIZABLE with retries.** Simpler to reason about; the cost is lower throughput on one very hot account (measured by the load test).
+- **`FOR NO KEY UPDATE`, not `FOR UPDATE`.** Only the balance changes, and this mode does not block the key-share locks taken by foreign-key checks.
+- **Batch projection.** The consumer applies up to 500 events per transaction: it claims the event ids, sums the effect per account in memory and writes each row once, in sorted order.
 - **Outbox polling instead of change data capture.** No extra infrastructure. Reading the Postgres WAL (Debezium) would cut latency and polling load.
 - **At-least-once delivery plus idempotent consumers** instead of Kafka transactions. The consumer writes to Postgres, so the dedupe has to live there anyway.
 - **Orchestrated saga instead of choreography.** One worker owns the payout state, which makes retries, timeouts and compensation explicit and testable.
@@ -188,5 +216,5 @@ Not in scope: authentication, multi-currency conversion, a real bank integration
 - [x] Read models from Kafka events: idempotent consumer, rebuild
 - [x] Observability: Prometheus metrics, health checks, Grafana dashboard
 - [ ] Distributed tracing across the outbox and Kafka
-- [ ] Load and chaos tests with published numbers
+- [x] Load test and crash-recovery test (`kill -9` under load)
 - [ ] Container image and infrastructure as code
