@@ -4,7 +4,7 @@ import { DbService } from '../db/db.service';
 import { DLQ_TOPIC } from '../kafka/kafka.service';
 import { LedgerService, PAYOUT_CLEARING_ACCOUNT_ID, WORLD_ACCOUNT_ID } from '../ledger/ledger.service';
 import { bankCallsTotal, payoutsFinalizedTotal } from '../observability/metrics';
-import { BANK_CLIENT, BankClient, PermanentBankError } from './bank.client';
+import { BANK_CLIENT, BankClient, PermanentBankError, TransientBankError } from './bank.client';
 import { PAYOUT_COLUMNS } from './payouts.service';
 
 interface ClaimedPayout {
@@ -34,6 +34,7 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
   private readonly baseBackoffMs = Number(process.env.PAYOUT_BACKOFF_BASE_MS ?? 1000);
   private readonly maxBackoffMs = Number(process.env.PAYOUT_BACKOFF_MAX_MS ?? 60_000);
   private readonly leaseSeconds = Number(process.env.PAYOUT_LEASE_SECONDS ?? 30);
+  private readonly bankTimeoutMs = Number(process.env.PAYOUT_BANK_TIMEOUT_MS ?? 10_000);
 
   constructor(
     private readonly db: DbService,
@@ -45,6 +46,10 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
     if (process.env.PAYOUT_WORKER_ENABLED === 'false') {
       this.log.log('payout worker disabled');
       return;
+    }
+    // While a worker waits for the bank, nobody else may pick the payout up.
+    if (this.bankTimeoutMs >= this.leaseSeconds * 1000) {
+      throw new Error('PAYOUT_BANK_TIMEOUT_MS must be shorter than PAYOUT_LEASE_SECONDS');
     }
     this.timer = setInterval(() => {
       if (!this.running) this.inFlight = this.tick();
@@ -87,12 +92,9 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
   private async process(p: ClaimedPayout) {
     let bankReference: string;
     try {
-      ({ bankReference } = await this.bank.send({
-        payoutId: p.id,
-        amount: p.amount,
-        currency: p.currency,
-        destination: p.destination,
-      }));
+      ({ bankReference } = await this.withTimeout(
+        this.bank.send({ payoutId: p.id, amount: p.amount, currency: p.currency, destination: p.destination }),
+      ));
     } catch (err) {
       const message = (err as Error).message;
       if (err instanceof PermanentBankError) {
@@ -106,6 +108,16 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
     // If this throws (e.g. database down) the payout stays RESERVED and is retried after the
     // lease expires; the bank call is idempotent, so the retry cannot pay twice.
     await this.settle(p, bankReference);
+  }
+
+  /** A bank that does not answer in time is treated like a timeout from the bank: retry later. */
+  private withTimeout<T>(call: Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new TransientBankError(`no answer from the bank within ${this.bankTimeoutMs}ms`)), this.bankTimeoutMs);
+    });
+    call.catch(() => undefined); // a late failure of the abandoned call must not become an unhandled rejection
+    return Promise.race([call, timeout]).finally(() => clearTimeout(timer));
   }
 
   /** Saga step 3a: clearing -> world. */
@@ -171,7 +183,7 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
   private async giveUp(p: ClaimedPayout, lastError: string) {
     let status;
     try {
-      status = await this.bank.getStatus(p.id);
+      status = await this.withTimeout(this.bank.getStatus(p.id));
     } catch (err) {
       // Can't tell what happened: park it for a human and alert via the DLQ. Money stays in clearing.
       const parked = await this.db.tx(async (c) => {

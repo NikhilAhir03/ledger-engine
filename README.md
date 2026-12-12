@@ -211,11 +211,11 @@ CI checks that Prometheus scrapes the API and that every query used by the dashb
 - **Outbox polling instead of change data capture.** No extra infrastructure. Reading the Postgres WAL (Debezium) would cut latency and polling load.
 - **At-least-once delivery plus idempotent consumers** instead of Kafka transactions. The consumer writes to Postgres, so the dedupe has to live there anyway.
 - **Orchestrated saga instead of choreography.** One worker owns the payout state, which makes retries, timeouts and compensation explicit and testable.
-- **Check the bank before compensating.** After a transient failure the bank may have paid; refunding blindly would lose money.
+- **Check the bank before compensating.** After a transient failure the bank may have paid; refunding blindly would lose money. The remaining gap is a request that is still in flight at the bank when the status is checked; a real integration needs the bank to expire or cancel it.
 - **Read models in the same database, in separate tables.** Enough to show the pattern; in production they would move to their own store.
 - **Rebuild replays the outbox table.** That assumes outbox rows are kept. With outbox pruning, the rebuild would read the Kafka topic from the first offset instead.
 
-Not in scope: authentication, multi-currency conversion, a real bank integration.
+Not in scope: authentication, multi-currency conversion, a real bank integration, pruning of old outbox and idempotency rows.
 
 ## Roadmap
 

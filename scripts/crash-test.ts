@@ -46,6 +46,7 @@ async function startServer() {
       PAYOUT_MAX_ATTEMPTS: '8',
       PAYOUT_BACKOFF_BASE_MS: '100',
       PAYOUT_LEASE_SECONDS: '2',        // a payout claimed by a killed worker is retried after 2s
+      PAYOUT_BANK_TIMEOUT_MS: '1000',
       KAFKA_SESSION_TIMEOUT_MS: '6000', // the consumer group forgets a killed consumer after 6s
     },
     stdio: ['ignore', 'pipe', 'pipe'],
