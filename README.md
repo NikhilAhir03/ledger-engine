@@ -161,6 +161,30 @@ The image is a two-stage build (compile, then production dependencies only), run
 has a health check on `/health/ready` and shuts down cleanly on `SIGTERM` (in-flight work is finished first).
 CI builds this image and runs the tests against the container.
 
+## Load test
+
+`npm run load-test` drives the API with 50 connections, then checks that no request failed, the books balance
+and the read side caught up. Numbers from the CI run of commit `fddd4b8` (12 Dec 2026):
+
+| Scenario | Requests/s | p50 | p97.5 | p99 | Failed |
+|---|---:|---:|---:|---:|---:|
+| Balance reads | 6,184 | 7 ms | 14 ms | 17 ms | 0 |
+| Transfers between random accounts | 903 | 53 ms | 83 ms | 90 ms | 0 |
+| Transfers out of one hot account | 287 | 175 ms | 214 ms | 232 ms | 0 |
+
+Read side: 23,802 events went through outbox, Kafka and the consumer. 276 were still in flight when the write
+load stopped, and all of them were applied 0.8 s later.
+
+How to read this:
+
+- It is **one API process on a shared 4-core GitHub runner**, together with PostgreSQL, Kafka, Prometheus, Grafana
+  and the load generator. Treat the numbers as a floor; they also vary between runs. Every CI run publishes its own
+  table in the job summary.
+- A transfer is about ten SQL statements in one transaction, so the single Node.js process is the limit.
+  The API keeps no state in memory, so more instances can run side by side.
+- The hot-account scenario is the worst case for row locks: every transfer waits for the same account row.
+  That is the price of never overdrawing an account.
+
 ## Crash recovery
 
 `npm run crash-test` runs 10 transfer clients and 4 payout clients against the API and kills it with `SIGKILL`
