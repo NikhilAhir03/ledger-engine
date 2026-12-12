@@ -1,0 +1,194 @@
+import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { DbService } from '../db/db.service';
+import { LedgerService, PAYOUT_CLEARING_ACCOUNT_ID, WORLD_ACCOUNT_ID } from '../ledger/ledger.service';
+import { BANK_CLIENT, BankClient, PermanentBankError } from './bank.client';
+import { PAYOUT_COLUMNS } from './payouts.service';
+
+export const DLQ_TOPIC = 'ledger.payouts.dlq';
+
+interface ClaimedPayout {
+  id: string;
+  account_id: string;
+  amount: string;
+  currency: string;
+  destination: string;
+  attempts: number;
+}
+
+/**
+ * Saga orchestrator for payouts.
+ * - Claims due payouts with a lease (locked_until) so several workers can run safely.
+ * - Calls the bank OUTSIDE any DB transaction (never hold row locks across a network call).
+ * - Finalizes (settle or reverse) in a DB transaction that re-checks status, so a payout
+ *   can only ever be finalized once, even if two workers race after a lease expires.
+ */
+@Injectable()
+export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
+  private readonly log = new Logger(PayoutWorker.name);
+  private timer?: NodeJS.Timeout;
+  private running = false;
+
+  private readonly maxAttempts = Number(process.env.PAYOUT_MAX_ATTEMPTS ?? 5);
+  private readonly baseBackoffMs = Number(process.env.PAYOUT_BACKOFF_BASE_MS ?? 1000);
+  private readonly maxBackoffMs = Number(process.env.PAYOUT_BACKOFF_MAX_MS ?? 60_000);
+  private readonly leaseSeconds = Number(process.env.PAYOUT_LEASE_SECONDS ?? 30);
+
+  constructor(
+    private readonly db: DbService,
+    private readonly ledger: LedgerService,
+    @Inject(BANK_CLIENT) private readonly bank: BankClient,
+  ) {}
+
+  onModuleInit() {
+    if (process.env.PAYOUT_WORKER_ENABLED === 'false') {
+      this.log.log('payout worker disabled');
+      return;
+    }
+    this.timer = setInterval(() => void this.tick(), Number(process.env.PAYOUT_POLL_MS ?? 250));
+    this.log.log(`payout worker started (maxAttempts=${this.maxAttempts}, baseBackoff=${this.baseBackoffMs}ms)`);
+  }
+
+  onModuleDestroy() {
+    if (this.timer) clearInterval(this.timer);
+  }
+
+  async tick() {
+    if (this.running) return;
+    this.running = true;
+    try {
+      const { rows } = await this.db.query(
+        `UPDATE payouts
+            SET locked_until = now() + make_interval(secs => $1), attempts = attempts + 1, updated_at = now()
+          WHERE id IN (
+                SELECT id FROM payouts
+                 WHERE status = 'RESERVED' AND next_attempt_at <= now()
+                   AND (locked_until IS NULL OR locked_until < now())
+                 ORDER BY next_attempt_at LIMIT 20
+                 FOR UPDATE SKIP LOCKED)
+        RETURNING id, account_id, amount::text AS amount, currency, destination, attempts`,
+        [this.leaseSeconds],
+      );
+      await Promise.all(rows.map((p: ClaimedPayout) => this.process(p)));
+    } catch (err) {
+      this.log.error(`tick failed: ${(err as Error).message}`);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async process(p: ClaimedPayout) {
+    try {
+      const { bankReference } = await this.bank.send({
+        payoutId: p.id,
+        amount: p.amount,
+        currency: p.currency,
+        destination: p.destination,
+      });
+      await this.settle(p, bankReference);
+    } catch (err) {
+      const message = (err as Error).message;
+      if (err instanceof PermanentBankError) {
+        await this.reverse(p, `rejected by bank: ${message}`, false);
+      } else if (p.attempts >= this.maxAttempts) {
+        await this.giveUp(p, message);
+      } else {
+        await this.scheduleRetry(p, message);
+      }
+    }
+  }
+
+  /** Saga step 3a: clearing -> world. */
+  private async settle(p: ClaimedPayout, bankReference: string) {
+    await this.db.tx(async (c) => {
+      if (!(await this.lockIfReserved(c, p.id))) return;
+      await this.ledger.post(c, {
+        fromAccountId: PAYOUT_CLEARING_ACCOUNT_ID,
+        toAccountId: WORLD_ACCOUNT_ID,
+        amount: p.amount,
+        currency: p.currency,
+        reference: `payout:${p.id}:settle`,
+        postingKey: `payout-settle:${p.id}`,
+      });
+      const { rows: [payout] } = await c.query(
+        `UPDATE payouts SET status = 'SETTLED', bank_reference = $2, locked_until = NULL,
+                failure_reason = NULL, updated_at = now()
+          WHERE id = $1 RETURNING ${PAYOUT_COLUMNS}`,
+        [p.id, bankReference],
+      );
+      await this.ledger.emit(c, { aggregateType: 'payout', aggregateId: p.id, eventType: 'payout.settled', payload: payout });
+    });
+    this.log.log(`payout ${p.id} settled (${bankReference}) after ${p.attempts} attempt(s)`);
+  }
+
+  /** Saga step 3b (compensation): clearing -> user. */
+  private async reverse(p: ClaimedPayout, reason: string, deadLetter: boolean) {
+    await this.db.tx(async (c) => {
+      if (!(await this.lockIfReserved(c, p.id))) return;
+      await this.ledger.post(c, {
+        fromAccountId: PAYOUT_CLEARING_ACCOUNT_ID,
+        toAccountId: p.account_id,
+        amount: p.amount,
+        currency: p.currency,
+        reference: `payout:${p.id}:reverse`,
+        postingKey: `payout-reverse:${p.id}`,
+      });
+      const { rows: [payout] } = await c.query(
+        `UPDATE payouts SET status = 'REVERSED', failure_reason = $2, locked_until = NULL, updated_at = now()
+          WHERE id = $1 RETURNING ${PAYOUT_COLUMNS}`,
+        [p.id, reason],
+      );
+      await this.ledger.emit(c, { aggregateType: 'payout', aggregateId: p.id, eventType: 'payout.reversed', payload: payout });
+      if (deadLetter) {
+        await this.ledger.emit(c, {
+          aggregateType: 'payout', aggregateId: p.id, eventType: 'payout.dead_lettered', payload: payout, topic: DLQ_TOPIC,
+        });
+      }
+    });
+    this.log.warn(`payout ${p.id} reversed: ${reason}`);
+  }
+
+  /**
+   * Retries exhausted. The last error was transient, so the bank MAY have paid and the
+   * response got lost. Ask the bank before refunding; reversing a paid payout loses money.
+   */
+  private async giveUp(p: ClaimedPayout, lastError: string) {
+    let status;
+    try {
+      status = await this.bank.getStatus(p.id);
+    } catch (err) {
+      // Can't tell what happened: park it for a human and alert via the DLQ. Money stays in clearing.
+      await this.db.tx(async (c) => {
+        if (!(await this.lockIfReserved(c, p.id))) return;
+        const { rows: [payout] } = await c.query(
+          `UPDATE payouts SET next_attempt_at = 'infinity', locked_until = NULL, updated_at = now(),
+                  failure_reason = $2 WHERE id = $1 RETURNING ${PAYOUT_COLUMNS}`,
+          [p.id, `needs manual reconciliation: ${lastError}; status check failed: ${(err as Error).message}`],
+        );
+        await this.ledger.emit(c, {
+          aggregateType: 'payout', aggregateId: p.id, eventType: 'payout.needs_reconciliation', payload: payout, topic: DLQ_TOPIC,
+        });
+      });
+      return;
+    }
+    if (status.status === 'PAID') return this.settle(p, status.bankReference);
+    return this.reverse(p, `retries exhausted after ${p.attempts} attempts: ${lastError}`, true);
+  }
+
+  private async scheduleRetry(p: ClaimedPayout, lastError: string) {
+    // Exponential backoff with jitter, so a recovering bank isn't hit by every retry at once.
+    const exp = Math.min(this.baseBackoffMs * 2 ** (p.attempts - 1), this.maxBackoffMs);
+    const delayMs = Math.round(exp / 2 + Math.random() * (exp / 2));
+    await this.db.query(
+      `UPDATE payouts SET next_attempt_at = now() + make_interval(secs => $2::double precision / 1000),
+              locked_until = NULL, failure_reason = $3, updated_at = now()
+        WHERE id = $1 AND status = 'RESERVED'`,
+      [p.id, delayMs, `attempt ${p.attempts} failed: ${lastError}`],
+    );
+    this.log.debug(`payout ${p.id} retry in ${delayMs}ms (${lastError})`);
+  }
+
+  private async lockIfReserved(c: import('pg').PoolClient, id: string) {
+    const { rows } = await c.query(`SELECT status FROM payouts WHERE id = $1 FOR UPDATE`, [id]);
+    return rows[0]?.status === 'RESERVED';
+  }
+}

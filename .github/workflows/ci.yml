@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-race-test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ledger
+          POSTGRES_PASSWORD: ledger
+          POSTGRES_DB: ledger
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U ledger"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgres://ledger:ledger@localhost:5432/ledger
+      OUTBOX_RELAY_ENABLED: "false"
+      PAYOUT_MAX_ATTEMPTS: "4"
+      PAYOUT_BACKOFF_BASE_MS: "100"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci || npm install
+      - run: npm run build
+      - run: npm run migrate
+      - name: Start API
+        run: |
+          node dist/main.js &
+          for i in $(seq 1 30); do curl -s localhost:3000/accounts/00000000-0000-4000-8000-000000000001 && break; sleep 1; done
+      - run: npm run race-test
+      - run: npm run payout-test
