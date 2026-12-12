@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { PoolClient } from 'pg';
+import { EVENTS_TOPIC } from '../kafka/kafka.service';
 
 export const WORLD_ACCOUNT_ID = '00000000-0000-4000-8000-000000000001';
 export const PAYOUT_CLEARING_ACCOUNT_ID = '00000000-0000-4000-8000-000000000002';
@@ -62,7 +63,7 @@ export class LedgerService {
     await c.query(`UPDATE accounts SET balance = balance - $2 WHERE id = $1`, [from.id, amount.toString()]);
     await c.query(`UPDATE accounts SET balance = balance + $2 WHERE id = $1`, [to.id, amount.toString()]);
 
-    return {
+    const posted = {
       transactionId: txn.id as string,
       fromAccountId: from.id as string,
       toAccountId: to.id as string,
@@ -71,13 +72,21 @@ export class LedgerService {
       reference: p.reference ?? null,
       createdAt: txn.created_at as Date,
     };
+    // Every posting emits exactly one accounting fact. Read models are built from these.
+    await this.emit(c, {
+      aggregateType: 'transaction',
+      aggregateId: posted.transactionId,
+      eventType: 'ledger.posted',
+      payload: posted,
+    });
+    return posted;
   }
 
   async emit(c: PoolClient, e: OutboxEvent) {
     await c.query(
       `INSERT INTO outbox (aggregate_type, aggregate_id, event_type, payload, topic)
        VALUES ($1, $2, $3, $4, $5)`,
-      [e.aggregateType, e.aggregateId, e.eventType, e.payload, e.topic ?? 'ledger.events'],
+      [e.aggregateType, e.aggregateId, e.eventType, e.payload, e.topic ?? EVENTS_TOPIC],
     );
   }
 }

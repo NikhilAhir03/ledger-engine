@@ -5,36 +5,51 @@ on:
   pull_request:
 
 jobs:
-  build-and-race-test:
+  e2e:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: ledger
-          POSTGRES_PASSWORD: ledger
-          POSTGRES_DB: ledger
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U ledger"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+    timeout-minutes: 15
     env:
-      DATABASE_URL: postgres://ledger:ledger@localhost:5432/ledger
-      OUTBOX_RELAY_ENABLED: "false"
       PAYOUT_MAX_ATTEMPTS: "4"
       PAYOUT_BACKOFF_BASE_MS: "100"
+      REQUIRE_KAFKA: "true"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
-      - run: npm ci || npm install
+
+      - name: Start Postgres and Kafka (same compose file developers use)
+        run: docker compose up -d --wait
+
+      - run: npm ci
+      - run: npm run typecheck
       - run: npm run build
       - run: npm run migrate
+
       - name: Start API
         run: |
-          node dist/main.js &
-          for i in $(seq 1 30); do curl -s localhost:3000/accounts/00000000-0000-4000-8000-000000000001 && break; sleep 1; done
-      - run: npm run race-test
-      - run: npm run payout-test
+          node dist/main.js > app.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf localhost:3000/read/status > /dev/null && exit 0
+            sleep 1
+          done
+          echo "API did not start"; cat app.log; exit 1
+
+      - name: Concurrency test (600 parallel requests)
+        run: npm run race-test
+      - name: Payout saga test
+        run: npm run payout-test
+      - name: Read-model test (through Kafka, redelivery, rebuild)
+        run: npm run projection-test
+
+      - name: Events really are in Kafka
+        run: |
+          docker compose exec -T kafka rpk topic consume ledger.events -n 3 -o start | grep -c '"topic"'
+          docker compose exec -T kafka rpk topic consume ledger.payouts.dlq -n 1 -o start | grep 'payout.dead_lettered'
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          tail -n 200 app.log || true
+          docker compose logs --tail 100

@@ -1,60 +1,73 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
-import { Kafka, Producer } from 'kafkajs';
+import { Partitioners, Producer } from 'kafkajs';
 import { DbService } from '../db/db.service';
+import { KafkaService } from '../kafka/kafka.service';
 
 /**
  * Polls the outbox table and publishes events to Kafka (at-least-once delivery).
- * FOR UPDATE SKIP LOCKED lets you run several relay instances without double-publishing a batch.
- * Consumers must still be idempotent (dedupe on the event id) because a crash between
- * "send" and "commit" will resend a batch.
+ *
+ * - A row is marked published only after Kafka acknowledged the batch, in the same DB
+ *   transaction that selected it. A crash in between re-sends the batch, so consumers
+ *   must be idempotent (they dedupe on eventId).
+ * - FOR UPDATE SKIP LOCKED lets several relay instances run without publishing the same
+ *   row twice at the same time. Ordering is then only guaranteed within one batch, which
+ *   is why the projections in this project are order-independent.
  */
 @Injectable()
 export class OutboxRelay implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(OutboxRelay.name);
   private producer?: Producer;
   private timer?: NodeJS.Timeout;
+  private inFlight: Promise<void> = Promise.resolve();
   private running = false;
-  private readonly topic = process.env.OUTBOX_TOPIC ?? 'ledger.events';
+  private stopped = false;
 
-  constructor(private readonly db: DbService) {}
+  constructor(
+    private readonly db: DbService,
+    private readonly kafka: KafkaService,
+  ) {}
 
-  async onModuleInit() {
-    if (process.env.OUTBOX_RELAY_ENABLED !== 'true') {
-      this.log.log('outbox relay disabled (set OUTBOX_RELAY_ENABLED=true)');
+  onModuleInit() {
+    if (!this.kafka.enabled) {
+      this.log.log('outbox relay disabled (KAFKA_ENABLED=false); events stay in the outbox table');
       return;
     }
-    const kafka = new Kafka({
-      clientId: 'ledger-outbox-relay',
-      brokers: (process.env.KAFKA_BROKERS ?? 'localhost:9092').split(','),
+    void this.kafka.startWithRetry('outbox relay', () => this.start(), () => this.stopped);
+  }
+
+  private async start() {
+    await this.kafka.ensureTopics();
+    const producer = this.kafka.client.producer({
+      idempotent: true,
+      maxInFlightRequests: 1,
+      createPartitioner: Partitioners.DefaultPartitioner,
     });
-    this.producer = kafka.producer({ idempotent: true, maxInFlightRequests: 1 });
-    await this.producer.connect();
-    this.timer = setInterval(() => void this.tick(), 500);
-    this.log.log(`outbox relay publishing to "${this.topic}"`);
+    await producer.connect();
+    this.producer = producer;
+    this.timer = setInterval(() => {
+      if (!this.running) this.inFlight = this.tick();
+    }, Number(process.env.OUTBOX_POLL_MS ?? 500));
   }
 
   private async tick() {
-    if (this.running || !this.producer) return;
     this.running = true;
     try {
       const published = await this.db.tx(async (c) => {
         const { rows } = await c.query(
           `SELECT id, topic, aggregate_id, event_type, payload, created_at FROM outbox
-            WHERE published_at IS NULL ORDER BY id LIMIT 100
+            WHERE published_at IS NULL ORDER BY id LIMIT 200
             FOR UPDATE SKIP LOCKED`,
         );
         if (rows.length === 0) return 0;
-        // Group by topic (normal events vs dead-letter) and send in one batch.
+
         const byTopic = new Map<string, typeof rows>();
-        for (const r of rows) {
-          const topic = r.topic === 'ledger.events' ? this.topic : r.topic;
-          byTopic.set(topic, [...(byTopic.get(topic) ?? []), r]);
-        }
+        for (const r of rows) byTopic.set(r.topic, [...(byTopic.get(r.topic) ?? []), r]);
+
         await this.producer!.sendBatch({
           topicMessages: [...byTopic].map(([topic, msgs]) => ({
             topic,
             messages: msgs.map((r) => ({
-              key: r.aggregate_id, // same key -> same partition -> ordered per aggregate
+              key: r.aggregate_id,
               value: JSON.stringify({ eventId: String(r.id), type: r.event_type, occurredAt: r.created_at, data: r.payload }),
               headers: { 'event-type': r.event_type },
             })),
@@ -65,6 +78,7 @@ export class OutboxRelay implements OnModuleInit, OnModuleDestroy {
       });
       if (published) this.log.debug(`published ${published} events`);
     } catch (err) {
+      // Nothing was marked published, so the same rows are retried on the next tick.
       this.log.error(`relay tick failed: ${(err as Error).message}`);
     } finally {
       this.running = false;
@@ -72,7 +86,9 @@ export class OutboxRelay implements OnModuleInit, OnModuleDestroy {
   }
 
   async onModuleDestroy() {
+    this.stopped = true;
     if (this.timer) clearInterval(this.timer);
+    await this.inFlight;
     await this.producer?.disconnect();
   }
 }

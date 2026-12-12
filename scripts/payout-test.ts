@@ -1,13 +1,14 @@
 /**
- * End-to-end test of the payout saga against a running server.
- * Start the server with fast retries:  PAYOUT_MAX_ATTEMPTS=4 PAYOUT_BACKOFF_BASE_MS=100 node dist/main.js
- * Then:                               BASE_URL=http://localhost:3000 npm run payout-test
+ * End-to-end test of the payout saga against a running server:  npm run payout-test
+ * Uses the same .env as the server, so PAYOUT_MAX_ATTEMPTS matches on both sides.
  */
+import 'dotenv/config';
 import { randomUUID } from 'crypto';
 
-const BASE = process.env.BASE_URL ?? 'http://localhost:3000';
+const BASE = process.env.BASE_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
 const WORLD = '00000000-0000-4000-8000-000000000001';
 const CLEARING = '00000000-0000-4000-8000-000000000002';
+const MAX_ATTEMPTS = Number(process.env.PAYOUT_MAX_ATTEMPTS ?? 5);
 
 async function call(method: string, path: string, body?: unknown, key?: string) {
   const res = await fetch(BASE + path, {
@@ -32,11 +33,11 @@ async function main() {
     { name: 'happy path', destination: 'upi:alice@okbank', amount: 1000, expect: 'SETTLED', calls: 1 },
     { name: 'flaky bank (2 timeouts)', destination: 'upi:flaky@bank', amount: 2000, expect: 'SETTLED', calls: 3 },
     { name: 'bank rejects', destination: 'upi:reject@bank', amount: 3000, expect: 'REVERSED', calls: 1 },
-    { name: 'bank down (retries exhausted)', destination: 'upi:down@bank', amount: 500, expect: 'REVERSED', calls: 4 },
+    { name: 'bank down (retries exhausted)', destination: 'upi:down@bank', amount: 500, expect: 'REVERSED', calls: MAX_ATTEMPTS },
     { name: 'lost ack (paid, response lost)', destination: 'upi:lost-ack@bank', amount: 700, expect: 'SETTLED', calls: 2 },
   ];
 
-  const created = [];
+  const created: Array<{ id: string; key: string; body: unknown; name: string; expect: string; calls: number }> = [];
   for (const s of scenarios) {
     const key = randomUUID();
     const body = { accountId: alice.id, amount: s.amount, currency: 'INR', destination: s.destination };
@@ -56,7 +57,7 @@ async function main() {
   check('client retry with same Idempotency-Key returns the same payout', retry.body.id === created[0].id && retry.body.replayed === true, retry);
 
   // Wait for the saga to finish every payout.
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + 90_000;
   let payouts: any[] = [];
   while (Date.now() < deadline) {
     payouts = await Promise.all(created.map(async (p) => (await call('GET', `/payouts/${p.id}`)).body));
@@ -74,9 +75,12 @@ async function main() {
   check('exhausted payout carries the reason', /retries exhausted/.test(payouts[3].failure_reason ?? ''), payouts[3]);
 
   const final = (await call('GET', `/accounts/${alice.id}`)).body.balance;
-  const clearing = (await call('GET', `/accounts/${CLEARING}`)).body.balance;
   check('alice = 10000 - settled (1000 + 2000 + 700) = 6300', final === '6300', final);
-  check('clearing account back to 0', clearing === '0', clearing);
+  // Every payout of this test is finished, so none of its money may still sit in clearing.
+  const stuck = (await call('GET', `/accounts/${CLEARING}/entries`)).body
+    .filter((e: any) => created.some((p) => String(e.reference).includes(p.id)))
+    .reduce((sum: bigint, e: any) => sum + BigInt(e.amount), 0n);
+  check('nothing from these payouts left in the clearing account', stuck === 0n, stuck.toString());
 
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);

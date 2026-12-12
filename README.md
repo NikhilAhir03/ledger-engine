@@ -1,108 +1,165 @@
 # ledger-engine
 
-A double-entry payments ledger that stays correct under concurrency, retries and crashes.
+[![CI](https://github.com/NikhilAhir03/ledger-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/NikhilAhir03/ledger-engine/actions/workflows/ci.yml)
+
+A double-entry payments ledger that stays correct under concurrency, client retries, bank failures and crashes.
 Built with **NestJS, TypeScript, PostgreSQL and Kafka**.
 
 ```
- client ──POST /transfers (Idempotency-Key)──▶ NestJS API
-                                                 │ one Postgres transaction:
-                                                 │  claim idempotency key
-                                                 │  lock accounts (ordered, FOR UPDATE)
-                                                 │  insert transaction + 2 entries
-                                                 │  update balances
-                                                 │  insert outbox event
-                                                 ▼
-                                            PostgreSQL ──▶ Outbox relay (SKIP LOCKED) ──▶ Kafka: ledger.events
+                       WRITE SIDE                                             READ SIDE
+ client ─ POST /transfers ─▶ NestJS API                                  GET /read/accounts/:id/summary
+          POST /payouts        │ one Postgres transaction:                GET /read/accounts/:id/daily
+          (Idempotency-Key)    │   claim idempotency key                          ▲
+                               │   lock accounts (ordered, FOR UPDATE)            │
+                               │   insert transaction + 2 entries         read models (rm_* tables)
+                               │   update balances                                ▲
+                               │   insert outbox events                           │ idempotent, order-independent
+                               ▼                                                  │
+                          PostgreSQL ─▶ outbox relay ─▶ Kafka: ledger.events ─▶ projection consumer
+                               ▲                         Kafka: ledger.payouts.dlq
+                 payout worker │ (saga: reserve → bank → settle / reverse)
 ```
 
 ## Guarantees
 
-| Problem | How it's handled |
+| Problem | How it is handled |
 |---|---|
-| Double spend under concurrency | Row locks with `SELECT ... FOR UPDATE`, taken in id order (no deadlocks) |
+| Double spend under concurrency | Row locks with `SELECT ... FOR UPDATE`, always taken in account-id order (no deadlocks) |
 | Overdraft | Checked in code **and** enforced by a `CHECK` constraint |
-| Unbalanced books | Deferred constraint trigger: every transaction's entries must sum to 0 at commit |
-| Client retries / double clicks | `Idempotency-Key` header; stored response is replayed, mismatched body → 422 |
-| Lost or phantom events (dual write) | Transactional outbox in the same DB transaction, relayed to Kafka |
-| Bank failures during payouts | Saga with retries, compensation and a dead-letter topic (see below) |
-| Float rounding | Money is `BIGINT` minor units (paise) |
+| Unbalanced books | Deferred constraint trigger: the entries of every transaction must sum to 0 at commit |
+| Client retries / double clicks | `Idempotency-Key` header: the stored response is replayed, the same key with a different body is rejected (422) |
+| Lost or phantom events (dual write) | Transactional outbox: events are written in the same DB transaction as the money movement, then relayed to Kafka |
+| Kafka outage | The API does not depend on Kafka. Events wait in the outbox and are published when the broker is back |
+| Bank failures during payouts | Saga with retries (exponential backoff + jitter), compensation and a dead-letter topic |
+| Duplicate or out-of-order events | Consumers dedupe on event id inside the same transaction as their updates; projections only add, so order does not matter |
+| Float rounding | Money is stored as `BIGINT` minor units (paise) |
+
+The tests below run in CI on every push, against real Postgres and a real Kafka-compatible broker.
 
 ## Run it
 
+Requirements: Node.js 20+, Docker.
+
 ```bash
-docker compose up -d          # Postgres 16 + Redpanda (Kafka API)
-cp .env.example .env && export $(cat .env | xargs)
+docker compose up -d --wait   # Postgres 16 + Redpanda (Kafka API)
 npm install
 npm run migrate
-npm run start:dev
-BASE_URL=http://localhost:3000 npm run race-test   # 600 concurrent requests, must PASS
+npm run start:dev             # API on http://localhost:3000
+```
+
+In a second terminal:
+
+```bash
+npm run race-test         # 600 concurrent requests: no double spend, retries deduplicated
+npm run payout-test       # payout saga: success, flaky bank, rejection, bank down, lost response
+npm run projection-test   # read models through Kafka, redelivery, rebuild
+```
+
+No `.env` file is needed: the defaults match `docker-compose.yml`. To change something, copy `.env.example` to `.env`.
+The same commands work in PowerShell, bash and zsh.
+
+Look at the events in Kafka:
+
+```bash
+docker compose exec kafka rpk topic consume ledger.events -n 5 -o start
 ```
 
 ## API
 
 ```bash
-# create accounts
+# create an account
 curl -X POST localhost:3000/accounts -H 'content-type: application/json' -d '{"name":"alice","currency":"INR"}'
 
-# deposit = transfer from the world account
+# deposit = transfer from the "world" account (amounts are in paise)
 curl -X POST localhost:3000/transfers -H 'content-type: application/json' -H 'idempotency-key: dep-1' \
   -d '{"fromAccountId":"00000000-0000-4000-8000-000000000001","toAccountId":"<alice>","amount":10000,"currency":"INR"}'
 
-curl localhost:3000/accounts/<id>
-curl localhost:3000/accounts/<id>/entries
-
-# payout to an external destination (async: 202, then poll)
+# payout to an external destination (asynchronous: 202 now, result later)
 curl -X POST localhost:3000/payouts -H 'content-type: application/json' -H 'idempotency-key: po-1' \
   -d '{"accountId":"<alice>","amount":2500,"currency":"INR","destination":"upi:alice@okbank"}'
 curl localhost:3000/payouts/<payoutId>
 ```
 
-## Roadmap (one milestone per week)
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/accounts` | Create an account |
+| GET | `/accounts/:id` | Balance (write side, strongly consistent) |
+| GET | `/accounts/:id/entries` | Last 100 ledger entries |
+| POST | `/transfers` | Move money between two accounts (needs `Idempotency-Key`) |
+| POST | `/payouts` | Start a payout (needs `Idempotency-Key`), returns 202 |
+| GET | `/payouts/:id` | Payout status: `RESERVED`, `SETTLED` or `REVERSED` |
+| GET | `/read/accounts/:id/summary` | Balance and totals from the read model (eventually consistent) |
+| GET | `/read/accounts/:id/daily` | Credits and debits per day |
+| GET | `/read/status` | Read-side lag and a consistency check against the ledger |
 
-- [x] **W1** Schema, double-entry invariants, transfers API
-- [x] **W2** Idempotency keys + concurrency race test in CI
-- [x] **W3** Transactional outbox + Kafka relay
-- [x] **W4** Payout saga: reserve → call bank → settle / compensate, with leases, exponential backoff + jitter, and a dead-letter topic
-- [ ] **W5** CQRS: Kafka consumer that builds a read model (daily statements, account history) with idempotent consumption; event replay
-- [ ] **W6** Observability: OpenTelemetry traces across API → DB → Kafka, Prometheus metrics, Grafana dashboard
-- [ ] **W7** Chaos + load: k6 load test (TPS, p50/p99 charts in this README), kill the relay mid-batch and prove no event is lost
-- [ ] **W8** Deploy: Dockerfile, Terraform (AWS RDS + MSK or ECS), docs/adr/ decision records
+## Events
 
-## Payout saga (Week 4)
+| Event | Topic | Emitted when |
+|---|---|---|
+| `ledger.posted` | `ledger.events` | Every posting (the accounting fact; read models are built from this) |
+| `transfer.completed` | `ledger.events` | A transfer request succeeded |
+| `payout.reserved` / `payout.settled` / `payout.reversed` | `ledger.events` | Payout state changes |
+| `payout.dead_lettered` | `ledger.payouts.dlq` | Retries were exhausted and the payout was refunded |
+| `payout.needs_reconciliation` | `ledger.payouts.dlq` | The bank's answer is unknown; a person has to look |
+
+Message format: `{ "eventId": "42", "type": "ledger.posted", "occurredAt": "...", "data": { ... } }`.
+Delivery is at-least-once, so consumers must dedupe on `eventId`.
+
+## Payout saga
 
 ```
-POST /payouts ──▶ [tx] user → clearing (reserve) + payout RESERVED + outbox payout.reserved   → 202
+POST /payouts ──▶ [tx] user → clearing (reserve) + payout RESERVED + outbox event            → 202
                          │
-PayoutWorker ── claim due payouts with a lease (FOR UPDATE SKIP LOCKED, locked_until)
+payout worker ── claims due payouts with a lease (FOR UPDATE SKIP LOCKED, locked_until)
      │
-     ├─ bank.send() OK ............▶ [tx] clearing → world   SETTLED   payout.settled
-     ├─ permanent error ...........▶ [tx] clearing → user    REVERSED  payout.reversed       (compensation)
-     ├─ transient, attempts left ..▶ next_attempt_at = now + backoff·2^n ± jitter
-     └─ transient, attempts used up ▶ ask bank getStatus()
-            ├─ PAID      ▶ settle (response was lost, the money did go out)
-            ├─ NOT_FOUND ▶ reverse + ledger.payouts.dlq: payout.dead_lettered
-            └─ unknown   ▶ park for manual reconciliation + DLQ alert (money stays in clearing)
+     ├─ bank.send() OK ..............▶ [tx] clearing → world   SETTLED
+     ├─ permanent error .............▶ [tx] clearing → user    REVERSED   (compensation)
+     ├─ transient error, tries left .▶ next attempt after backoff · 2^n, with jitter
+     └─ transient error, no tries left ▶ ask the bank for the payment status
+            ├─ PAID      ▶ settle (only the response was lost; the money did go out)
+            ├─ NOT_FOUND ▶ reverse + dead-letter event
+            └─ unknown   ▶ park for manual reconciliation + dead-letter event (money stays in clearing)
 ```
 
 | Failure | Handling |
 |---|---|
 | Bank timeout / 503 | Retry with exponential backoff and jitter (`PAYOUT_MAX_ATTEMPTS`, `PAYOUT_BACKOFF_BASE_MS`) |
-| Bank paid but response lost | Bank call is idempotent on payout id; before giving up, status is checked so a paid payout is never refunded |
-| Worker crashes mid-call | Lease (`locked_until`) expires and another worker retries; finalize re-checks status under a row lock, so settle/reverse happens once |
-| Two workers | `FOR UPDATE SKIP LOCKED` claims; never hold DB locks across the network call |
+| Bank paid but the response was lost | The bank call is idempotent on the payout id, and the status is checked before giving up, so a paid payout is never refunded |
+| Worker crashes mid-call | The lease expires and another worker retries; settle/reverse re-check the status under a row lock, so they happen once |
+| Several workers | `FOR UPDATE SKIP LOCKED` claims; DB locks are never held across the network call |
 
-The clearing account must always return to 0: every reserved rupee is either settled or reversed.
+The bank is behind the `BankClient` interface. `FakeBankClient` simulates all of the failures above; a real provider client can replace it.
 
-Test all paths (happy, flaky, rejected, bank down, lost ack):
-```bash
-PAYOUT_MAX_ATTEMPTS=4 PAYOUT_BACKOFF_BASE_MS=100 npm run start:dev
-BASE_URL=http://localhost:3000 npm run payout-test
-```
+## Read side (CQRS)
 
-## Design decisions (move these into `docs/adr/` as you go)
+`rm_account_balances` and `rm_account_daily` are written only by the projection consumer, from `ledger.posted` events.
 
-- **Pessimistic locks instead of SERIALIZABLE retries**: simpler to reason about for hot accounts; trade-off is lower throughput on a single hot account (W7 should measure this).
-- **Outbox polling instead of CDC**: no extra infra; a later ADR can compare it with Debezium or logical replication.
-- **At-least-once to Kafka**: consumers dedupe on `eventId`.
-- **Orchestrated saga (not choreography)**: one worker owns payout state, which makes retries, timeouts and compensation explicit and testable.
-- **Check status before compensating**: after a transient failure the bank may have paid; refunding blindly would lose money.
+- **Idempotent**: the event id goes into `processed_events` in the same transaction as the updates. A redelivered event changes nothing.
+- **Order-independent**: every update is an addition, so events may arrive in any order and from any partition.
+- **Rebuildable**: `npm run rebuild-read-model` drops the read models and replays the event log. It is safe while the consumer is running.
+- **Checkable**: `GET /read/status` reports the lag and how many accounts differ from the ledger (must be 0 once the lag is 0).
+
+`projection-test` proves the first three: it publishes every event a second time and expects an identical read model, then rebuilds and expects it again.
+
+## Design decisions
+
+- **Pessimistic row locks instead of SERIALIZABLE with retries.** Simpler to reason about; the cost is lower throughput on one very hot account.
+- **Outbox polling instead of change data capture.** No extra infrastructure. Reading the Postgres WAL (Debezium) would cut latency and polling load.
+- **At-least-once delivery plus idempotent consumers** instead of Kafka transactions. The consumer writes to Postgres, so the dedupe has to live there anyway.
+- **Orchestrated saga instead of choreography.** One worker owns the payout state, which makes retries, timeouts and compensation explicit and testable.
+- **Check the bank before compensating.** After a transient failure the bank may have paid; refunding blindly would lose money.
+- **Read models in the same database, in separate tables.** Enough to show the pattern; in production they would move to their own store.
+- **Rebuild replays the outbox table.** That assumes outbox rows are kept. With outbox pruning, the rebuild would read the Kafka topic from the first offset instead.
+
+Not in scope: authentication, multi-currency conversion, a real bank integration.
+
+## Roadmap
+
+- [x] Double-entry schema, transfers API
+- [x] Idempotency keys, concurrency test in CI
+- [x] Transactional outbox and Kafka relay
+- [x] Payout saga: leases, backoff, compensation, dead-letter topic
+- [x] Read models from Kafka events: idempotent consumer, rebuild
+- [ ] Observability: metrics, tracing, dashboard
+- [ ] Load and chaos tests with published numbers
+- [ ] Container image and infrastructure as code

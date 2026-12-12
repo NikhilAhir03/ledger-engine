@@ -1,10 +1,10 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { PoolClient } from 'pg';
 import { DbService } from '../db/db.service';
+import { DLQ_TOPIC } from '../kafka/kafka.service';
 import { LedgerService, PAYOUT_CLEARING_ACCOUNT_ID, WORLD_ACCOUNT_ID } from '../ledger/ledger.service';
 import { BANK_CLIENT, BankClient, PermanentBankError } from './bank.client';
 import { PAYOUT_COLUMNS } from './payouts.service';
-
-export const DLQ_TOPIC = 'ledger.payouts.dlq';
 
 interface ClaimedPayout {
   id: string;
@@ -26,6 +26,7 @@ interface ClaimedPayout {
 export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
   private readonly log = new Logger(PayoutWorker.name);
   private timer?: NodeJS.Timeout;
+  private inFlight: Promise<void> = Promise.resolve();
   private running = false;
 
   private readonly maxAttempts = Number(process.env.PAYOUT_MAX_ATTEMPTS ?? 5);
@@ -44,16 +45,18 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
       this.log.log('payout worker disabled');
       return;
     }
-    this.timer = setInterval(() => void this.tick(), Number(process.env.PAYOUT_POLL_MS ?? 250));
+    this.timer = setInterval(() => {
+      if (!this.running) this.inFlight = this.tick();
+    }, Number(process.env.PAYOUT_POLL_MS ?? 250));
     this.log.log(`payout worker started (maxAttempts=${this.maxAttempts}, baseBackoff=${this.baseBackoffMs}ms)`);
   }
 
-  onModuleDestroy() {
+  async onModuleDestroy() {
     if (this.timer) clearInterval(this.timer);
+    await this.inFlight; // let in-flight bank calls finish before the DB pool closes
   }
 
-  async tick() {
-    if (this.running) return;
+  private async tick() {
     this.running = true;
     try {
       const { rows } = await this.db.query(
@@ -68,7 +71,11 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
         RETURNING id, account_id, amount::text AS amount, currency, destination, attempts`,
         [this.leaseSeconds],
       );
-      await Promise.all(rows.map((p: ClaimedPayout) => this.process(p)));
+      const results = await Promise.allSettled(rows.map((p: ClaimedPayout) => this.process(p)));
+      for (const r of results) {
+        // The payout stays RESERVED; it is retried when its lease expires.
+        if (r.status === 'rejected') this.log.error(`payout processing failed: ${(r.reason as Error).message}`);
+      }
     } catch (err) {
       this.log.error(`tick failed: ${(err as Error).message}`);
     } finally {
@@ -99,8 +106,8 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
 
   /** Saga step 3a: clearing -> world. */
   private async settle(p: ClaimedPayout, bankReference: string) {
-    await this.db.tx(async (c) => {
-      if (!(await this.lockIfReserved(c, p.id))) return;
+    const done = await this.db.tx(async (c) => {
+      if (!(await this.lockIfReserved(c, p.id))) return false;
       await this.ledger.post(c, {
         fromAccountId: PAYOUT_CLEARING_ACCOUNT_ID,
         toAccountId: WORLD_ACCOUNT_ID,
@@ -116,14 +123,15 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
         [p.id, bankReference],
       );
       await this.ledger.emit(c, { aggregateType: 'payout', aggregateId: p.id, eventType: 'payout.settled', payload: payout });
+      return true;
     });
-    this.log.log(`payout ${p.id} settled (${bankReference}) after ${p.attempts} attempt(s)`);
+    if (done) this.log.log(`payout ${p.id} settled (${bankReference}) after ${p.attempts} attempt(s)`);
   }
 
   /** Saga step 3b (compensation): clearing -> user. */
   private async reverse(p: ClaimedPayout, reason: string, deadLetter: boolean) {
-    await this.db.tx(async (c) => {
-      if (!(await this.lockIfReserved(c, p.id))) return;
+    const done = await this.db.tx(async (c) => {
+      if (!(await this.lockIfReserved(c, p.id))) return false;
       await this.ledger.post(c, {
         fromAccountId: PAYOUT_CLEARING_ACCOUNT_ID,
         toAccountId: p.account_id,
@@ -143,8 +151,9 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
           aggregateType: 'payout', aggregateId: p.id, eventType: 'payout.dead_lettered', payload: payout, topic: DLQ_TOPIC,
         });
       }
+      return true;
     });
-    this.log.warn(`payout ${p.id} reversed: ${reason}`);
+    if (done) this.log.warn(`payout ${p.id} reversed: ${reason}`);
   }
 
   /**
@@ -187,7 +196,7 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
     this.log.debug(`payout ${p.id} retry in ${delayMs}ms (${lastError})`);
   }
 
-  private async lockIfReserved(c: import('pg').PoolClient, id: string) {
+  private async lockIfReserved(c: PoolClient, id: string) {
     const { rows } = await c.query(`SELECT status FROM payouts WHERE id = $1 FOR UPDATE`, [id]);
     return rows[0]?.status === 'RESERVED';
   }

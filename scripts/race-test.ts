@@ -3,11 +3,12 @@
  * plus duplicate retries of the same idempotency keys. Exactly 100 must succeed, the balance
  * must end at 0 (never negative), and the ledger must still sum to zero.
  *
- * Run against a live server:  BASE_URL=http://localhost:3000 npm run race-test
+ * Run against a live server:  npm run race-test
  */
+import 'dotenv/config';
 import { randomUUID } from 'crypto';
 
-const BASE = process.env.BASE_URL ?? 'http://localhost:3000';
+const BASE = process.env.BASE_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
 const WORLD = '00000000-0000-4000-8000-000000000001';
 
 async function post(path: string, body: unknown, key?: string) {

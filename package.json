@@ -1,15 +1,19 @@
 {
   "name": "ledger-engine",
   "version": "0.1.0",
-  "description": "Double-entry payments ledger with idempotency keys and a transactional outbox (NestJS + PostgreSQL + Kafka)",
+  "description": "Double-entry payments ledger with idempotency keys, a transactional outbox, saga-based payouts and Kafka-fed read models (NestJS + PostgreSQL + Kafka)",
   "license": "MIT",
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.check.json",
     "start": "node dist/main.js",
     "start:dev": "ts-node src/main.ts",
     "migrate": "ts-node scripts/migrate.ts",
     "race-test": "ts-node scripts/race-test.ts",
-    "payout-test": "ts-node scripts/payout-test.ts"
+    "payout-test": "ts-node scripts/payout-test.ts",
+    "projection-test": "ts-node scripts/projection-test.ts",
+    "rebuild-read-model": "ts-node scripts/rebuild-read-model.ts",
+    "test:e2e": "npm run race-test && npm run payout-test && npm run projection-test"
   },
   "dependencies": {
     "@nestjs/common": "^10.4.0",
@@ -17,6 +21,7 @@
     "@nestjs/platform-express": "^10.4.0",
     "class-transformer": "^0.5.1",
     "class-validator": "^0.14.1",
+    "dotenv": "^16.6.1",
     "kafkajs": "^2.2.4",
     "pg": "^8.12.0",
     "reflect-metadata": "^0.2.2",
@@ -27,5 +32,8 @@
     "@types/pg": "^8.11.6",
     "ts-node": "^10.9.2",
     "typescript": "^5.5.0"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
