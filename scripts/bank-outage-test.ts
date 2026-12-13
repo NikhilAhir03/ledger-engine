@@ -8,7 +8,7 @@
  * blindly: after the retries are used up and the bank still cannot be asked, the payout is
  * parked for a person. When the bank is back, an operator retry settles it, paid exactly once.
  */
-import { execSync } from 'child_process';
+import { exec } from 'child_process';
 import { randomUUID } from 'crypto';
 import { call, get } from './lib/api';
 
@@ -22,14 +22,26 @@ function check(name: string, ok: boolean, detail?: unknown) {
   if (!ok) failures++;
 }
 
+/** Runs a shell command without blocking this process (so its HTTP connections stay alive and healthy). */
+function run(command: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = exec(command, (err) => (err ? reject(err) : resolve()));
+    child.stdout?.pipe(process.stdout);
+    child.stderr?.pipe(process.stderr);
+  });
+}
+
 async function until<T>(fn: () => Promise<T>, good: (v: T) => boolean, timeoutMs: number): Promise<T> {
   const deadline = Date.now() + timeoutMs;
-  let value = await fn();
-  while (!good(value) && Date.now() < deadline) {
+  for (;;) {
+    try {
+      const value = await fn();
+      if (good(value) || Date.now() > deadline) return value;
+    } catch (err) {
+      if (Date.now() > deadline) throw err; // e.g. a connection that was closed while we waited
+    }
     await new Promise((r) => setTimeout(r, 300));
-    value = await fn();
   }
-  return value;
 }
 
 async function main() {
@@ -37,7 +49,7 @@ async function main() {
   const alice = (await call('POST', '/accounts', { name: 'outage-alice', currency: 'INR' })).body;
   await call('POST', '/transfers', { fromAccountId: WORLD, toAccountId: alice.id, amount: 5000, currency: 'INR' }, randomUUID());
 
-  execSync(stopCmd, { stdio: 'inherit' });
+  await run(stopCmd);
   let bankIsDown = true;
   try {
     const created = await call('POST', '/payouts', { accountId: alice.id, amount: 1200, currency: 'INR', destination: 'upi:alice@okbank' }, randomUUID());
@@ -50,7 +62,7 @@ async function main() {
     check('the money was not refunded blindly: still reserved', (await get(`/accounts/${alice.id}`)).balance === '3800');
     check('the bank was never reached', (await get(`/fake-bank/payments/${id}`)).timesPaid === 0);
 
-    execSync(startCmd, { stdio: 'inherit' });
+    await run(startCmd);
     bankIsDown = false;
     const retried = await until(() => call('POST', `/payouts/${id}/retry`), (r) => r.status === 200 || r.status === 409, 10_000);
     check('an operator hands the payout back to the worker', retried.status === 200, retried);
@@ -66,7 +78,7 @@ async function main() {
     check('balance is final: 5000 - 1200', (await get(`/accounts/${alice.id}`)).balance === '3800');
     check('a settled payout cannot be retried (409)', (await call('POST', `/payouts/${id}/retry`)).status === 409);
   } finally {
-    if (bankIsDown) execSync(startCmd, { stdio: 'inherit' });
+    if (bankIsDown) await run(startCmd);
   }
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);

@@ -25,6 +25,8 @@ spec:
       labels:
         app: bank
     spec:
+      # No Docker-link style variables (BANK_PORT=tcp://..., KAFKA_PORT=...) for other Services.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

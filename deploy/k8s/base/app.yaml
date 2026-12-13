@@ -44,6 +44,8 @@ spec:
         prometheus.io/path: /metrics
     spec:
       terminationGracePeriodSeconds: 30
+      # No Docker-link style variables (BANK_PORT=tcp://..., KAFKA_PORT=...) for other Services.
+      enableServiceLinks: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

@@ -1,6 +1,6 @@
 /**
  * Mock bank: a separate service that plays the payment provider over HTTP.
- *   node dist/mock-bank/main.js        (BANK_PORT, default 4000)
+ *   node dist/mock-bank/main.js        (MOCK_BANK_PORT, default 4000)
  *
  * It verifies the request signature, deduplicates on the Idempotency-Key and keeps what it
  * paid in its own tables. For a "lost-ack" destination it really pays and then drops the
@@ -13,7 +13,8 @@ import { DbService } from '../db/db.service';
 import { BankPayment, signBankRequest } from '../payouts/bank.client';
 import { SimulatedBank } from '../payouts/simulated-bank';
 
-const PORT = Number(process.env.BANK_PORT ?? 4000);
+// Not BANK_PORT: Kubernetes injects BANK_PORT=tcp://<ip>:4000 into every pod next to a Service called "bank".
+const PORT = Number(process.env.MOCK_BANK_PORT ?? 4000);
 const SECRET = process.env.BANK_API_SECRET ?? 'dev-bank-secret';
 const MAX_CLOCK_SKEW_MS = 5 * 60_000;
 
