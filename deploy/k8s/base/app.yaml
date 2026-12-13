@@ -6,6 +6,7 @@ metadata:
 stringData:
   DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger
   API_KEYS: ""
+  BANK_API_SECRET: dev-bank-secret
 ---
 apiVersion: v1
 kind: Service
@@ -71,6 +72,8 @@ spec:
           env:
             - name: KAFKA_BROKERS
               value: kafka:9092
+            - name: BANK_URL
+              value: http://bank:4000
           readinessProbe:
             httpGet:
               path: /health/ready

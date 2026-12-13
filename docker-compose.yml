@@ -78,14 +78,36 @@ services:
 
   # Optional: run the API itself in Docker instead of `npm run start:dev`:
   #   docker compose --profile app up -d --build --wait
+  # The mock bank: the payment provider as its own service, reached over HTTP.
+  bank:
+    build: .
+    image: ledger-engine:local
+    profiles: ["app"]
+    command: ["node", "dist/mock-bank/main.js"]
+    environment:
+      DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger
+      BANK_API_SECRET: dev-bank-secret
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:4000/health || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
   app:
     build: .
+    image: ledger-engine:local
     profiles: ["app"]
     # Migrations take an advisory lock, so several replicas can start at the same time.
     command: ["sh", "-c", "node dist/migrate.js && exec node dist/main.js"]
     environment:
       DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger
       KAFKA_BROKERS: kafka:29092
+      BANK_URL: http://bank:4000
+      BANK_API_SECRET: dev-bank-secret
+      PAYOUT_BANK_TIMEOUT_MS: ${PAYOUT_BANK_TIMEOUT_MS:-10000}
       API_KEYS: ${API_KEYS:-}
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       PAYOUT_MAX_ATTEMPTS: ${PAYOUT_MAX_ATTEMPTS:-5}
@@ -96,4 +118,6 @@ services:
       postgres:
         condition: service_healthy
       kafka:
+        condition: service_healthy
+      bank:
         condition: service_healthy

@@ -22,6 +22,15 @@ export const fxTransfersTotal = new Counter({
   labelNames: ['pair', 'result'],
 });
 
+export const fxFeedFailuresTotal = new Counter({
+  name: 'fx_feed_failures_total',
+  help: 'Failed fetches from the exchange-rate feed',
+});
+export const fxFeedLastSuccess = new Gauge({
+  name: 'fx_feed_last_success_timestamp_seconds',
+  help: 'When the exchange-rate feed was last refreshed completely',
+});
+
 export const payoutsCreatedTotal = new Counter({
   name: 'payouts_created_total',
   help: 'Accepted payout requests',

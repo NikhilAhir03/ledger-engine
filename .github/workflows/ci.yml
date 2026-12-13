@@ -53,6 +53,11 @@ jobs:
         run: npm run fx-test
       - name: Per-client permissions test
         run: npm run permissions-test
+      - name: Exchange-rate feed test (against a local stub)
+        run: npm run fx-feed-test
+      - name: The real public rate feed answers in the expected format
+        run: npm run fx-feed-live-check
+        continue-on-error: true   # an outage of a third-party API must not fail the build
 
       - name: Events really are in Kafka
         run: |
@@ -113,6 +118,7 @@ jobs:
       REQUIRE_KAFKA: "true"
       API_KEYS: "ci-key-one,ci-key-two"   # this job runs with authentication switched on
       API_KEY: "ci-key-two"
+      PAYOUT_BANK_TIMEOUT_MS: "2000"      # in this job the bank is a separate container
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -142,6 +148,12 @@ jobs:
           npm run projection-test
           npm run maintenance-test
           npm run fx-test
+
+      - name: Bank outage (stop the bank container, payout is parked, operator retry settles it)
+        run: npm run bank-outage-test
+        env:
+          BANK_STOP_CMD: docker compose --profile app stop bank
+          BANK_START_CMD: docker compose --profile app up -d --wait bank
 
       - name: Image runs as non-root and stops cleanly
         run: |
@@ -177,11 +189,12 @@ jobs:
           docker build -t ledger-engine:local .
           kind load docker-image ledger-engine:local
 
-      - name: Deploy (PostgreSQL, Kafka, two API replicas)
+      - name: Deploy (PostgreSQL, Kafka, mock bank, two API replicas)
         run: |
           kubectl apply -k deploy/k8s/overlays/kind
           kubectl -n ledger rollout status statefulset/postgres --timeout=240s
           kubectl -n ledger rollout status statefulset/kafka --timeout=240s
+          kubectl -n ledger rollout status deployment/bank --timeout=240s
           kubectl -n ledger rollout status deployment/ledger-engine --timeout=240s
           test "$(kubectl -n ledger get deployment ledger-engine -o jsonpath='{.status.readyReplicas}')" = "2"
 

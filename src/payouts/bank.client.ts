@@ -1,5 +1,7 @@
 import { Injectable } from '@nestjs/common';
+import { createHmac } from 'crypto';
 import { DbService } from '../db/db.service';
+import { SimulatedBank } from './simulated-bank';
 
 export class PermanentBankError extends Error {}   // e.g. invalid account: retrying will never help
 export class TransientBankError extends Error {}   // e.g. timeout / 503: retry with backoff
@@ -20,67 +22,95 @@ export interface BankClient {
 
 export const BANK_CLIENT = Symbol('BANK_CLIENT');
 
-/**
- * Simulated bank for local runs and tests. Its state lives in its own tables and is written
- * outside the ledger's transactions, the way a real external system behaves: it keeps what it
- * paid even if this process is killed. Behaviour is chosen by the destination string:
- *   "...reject..."   -> permanent rejection
- *   "...flaky..."    -> the first two calls time out, the third succeeds
- *   "...down..."     -> always unavailable (retries get exhausted)
- *   "...lost-ack..." -> pays on the first call but the response is "lost" (timeout);
- *                       the retry must NOT pay a second time
- *   anything else    -> succeeds
- * FAKE_BANK_TRANSIENT_RATE (0..1) adds random timeouts on top.
- */
+/** The simulated bank inside this process. Default for local development: nothing else to start. */
 @Injectable()
 export class FakeBankClient implements BankClient {
-  private readonly randomFailRate = Number(process.env.FAKE_BANK_TRANSIENT_RATE ?? 0);
+  private readonly bank: SimulatedBank;
 
-  constructor(private readonly db: DbService) {}
+  constructor(db: DbService) {
+    this.bank = new SimulatedBank(db);
+  }
 
   async send(p: BankPayment) {
-    const { rows: [{ calls }] } = await this.db.query(
-      `INSERT INTO fake_bank_calls (payout_id, calls) VALUES ($1, 1)
-       ON CONFLICT (payout_id) DO UPDATE SET calls = fake_bank_calls.calls + 1
-       RETURNING calls`,
-      [p.payoutId],
-    );
-    await new Promise((r) => setTimeout(r, 20 + Math.random() * 30)); // network latency
-
-    const existing = await this.getStatus(p.payoutId);
-    if (existing.status === 'PAID') return { bankReference: existing.bankReference }; // idempotent
-
-    if (p.destination.includes('reject')) throw new PermanentBankError('beneficiary account invalid');
-    if (p.destination.includes('down')) throw new TransientBankError('bank unavailable (503)');
-    if (p.destination.includes('flaky') && calls <= 2) throw new TransientBankError('bank timeout');
-    if (Math.random() < this.randomFailRate) throw new TransientBankError('random bank timeout');
-
-    const bankReference = `BANK-${p.payoutId.slice(0, 8).toUpperCase()}`;
-    await this.db.query(
-      `INSERT INTO fake_bank_payments (payout_id, amount, currency, destination, bank_reference)
-       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (payout_id) DO NOTHING`,
-      [p.payoutId, p.amount, p.currency, p.destination, bankReference],
-    );
-    if (p.destination.includes('lost-ack') && calls === 1) {
-      throw new TransientBankError('timeout after the bank processed the payment');
+    const result = await this.bank.pay(p);
+    switch (result.outcome) {
+      case 'paid':
+        return { bankReference: result.bankReference };
+      case 'rejected':
+        throw new PermanentBankError(result.reason);
+      case 'unavailable':
+        throw new TransientBankError(result.reason);
+      case 'paid-but-response-lost':
+        throw new TransientBankError('timeout after the bank processed the payment');
     }
-    return { bankReference };
+  }
+
+  getStatus(payoutId: string) {
+    return this.bank.status(payoutId);
+  }
+}
+
+export function signBankRequest(secret: string, timestamp: string, body: string) {
+  return createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex');
+}
+
+/**
+ * A bank behind HTTP, the way a real payment provider is reached (set BANK_URL to use it):
+ *
+ *   POST {BANK_URL}/payments           create a payment; the payout id is the Idempotency-Key
+ *   GET  {BANK_URL}/payments/:payoutId look a payment up
+ *
+ * Every request is signed with HMAC-SHA256 over "<timestamp>.<body>" (BANK_API_SECRET).
+ * How answers are read:
+ *   2xx                          paid
+ *   4xx                          the bank refused the payment: permanent, do not retry
+ *   5xx, 401, 403, 408, 425, 429 retry later (401/403 are about our credentials, not the payment)
+ *   no answer (network error, connection closed, timeout)   unknown: retry later, and ask for
+ *                                the status before giving up, because the bank may have paid
+ */
+@Injectable()
+export class HttpBankClient implements BankClient {
+  private readonly baseUrl = (process.env.BANK_URL ?? '').replace(/\/+$/, '');
+  private readonly secret = process.env.BANK_API_SECRET ?? 'dev-bank-secret';
+  private readonly timeoutMs = Number(process.env.PAYOUT_BANK_TIMEOUT_MS ?? 10_000);
+
+  private async request(method: 'GET' | 'POST', path: string, body?: unknown, idempotencyKey?: string): Promise<Response> {
+    const payload = body === undefined ? '' : JSON.stringify(body);
+    const timestamp = String(Date.now());
+    try {
+      return await fetch(this.baseUrl + path, {
+        method,
+        headers: {
+          'content-type': 'application/json',
+          'x-timestamp': timestamp,
+          'x-signature': signBankRequest(this.secret, timestamp, payload),
+          ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
+        },
+        body: body === undefined ? undefined : payload,
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch (err) {
+      const cause = (err as { cause?: { code?: string } }).cause?.code;
+      throw new TransientBankError(`no answer from the bank (${cause ?? (err as Error).name}: ${(err as Error).message})`);
+    }
+  }
+
+  async send(p: BankPayment) {
+    const res = await this.request('POST', '/payments', p, p.payoutId);
+    const body = (await res.json().catch(() => ({}))) as { bankReference?: string; error?: string };
+    if (res.ok && typeof body.bankReference === 'string') return { bankReference: body.bankReference };
+    const reason = body.error ?? `bank answered ${res.status}`;
+    // 401/403 say something about our credentials, not about this payment: never refund because of them.
+    if (res.status >= 500 || [401, 403, 408, 425, 429].includes(res.status) || res.ok) throw new TransientBankError(reason);
+    throw new PermanentBankError(reason);
   }
 
   async getStatus(payoutId: string) {
-    const { rows } = await this.db.query(`SELECT bank_reference FROM fake_bank_payments WHERE payout_id = $1`, [payoutId]);
-    return rows[0]
-      ? { status: 'PAID' as const, bankReference: rows[0].bank_reference as string }
-      : { status: 'NOT_FOUND' as const };
-  }
-
-  /** For tests: what the bank saw for one payout. */
-  async inspect(payoutId: string) {
-    const { rows: [r] } = await this.db.query(
-      `SELECT COALESCE((SELECT calls FROM fake_bank_calls WHERE payout_id = $1), 0) AS calls,
-              (SELECT count(*) FROM fake_bank_payments WHERE payout_id = $1)::int AS times_paid`,
-      [payoutId],
-    );
-    return { calls: r.calls as number, timesPaid: r.times_paid as number, paid: r.times_paid > 0 };
+    const res = await this.request('GET', `/payments/${payoutId}`);
+    if (res.status === 404) return { status: 'NOT_FOUND' as const };
+    const body = (await res.json().catch(() => ({}))) as { bankReference?: string };
+    if (res.ok && typeof body.bankReference === 'string') return { status: 'PAID' as const, bankReference: body.bankReference };
+    // Anything else is "we do not know": the worker then parks the payout for a person to look at.
+    throw new TransientBankError(`bank status check answered ${res.status}`);
   }
 }

@@ -32,6 +32,9 @@ const digits = (currency: string) => MINOR_UNIT_DIGITS[currency] ?? 2;
  */
 @Injectable()
 export class FxService {
+  /** Reference rates are not published on weekends and holidays, hence four days by default. */
+  private readonly maxFeedAgeHours = Number(process.env.FX_RATE_MAX_AGE_HOURS ?? 96);
+
   constructor(
     private readonly db: DbService,
     private readonly ledger: LedgerService,
@@ -40,15 +43,22 @@ export class FxService {
   async setRate(base: string, quote: string, rate: string) {
     const { rows } = await this.db.query(
       `INSERT INTO fx_rates (base, quote, rate) VALUES ($1, $2, $3)
-       ON CONFLICT (base, quote) DO UPDATE SET rate = EXCLUDED.rate, updated_at = now()
-       RETURNING base, quote, rate::text AS rate, updated_at`,
+       ON CONFLICT (base, quote) DO UPDATE SET rate = EXCLUDED.rate, updated_at = now(), source = 'manual'
+       RETURNING base, quote, rate::text AS rate, source, updated_at`,
       [base, quote, rate],
     );
     return rows[0];
   }
 
   async rates() {
-    return (await this.db.query(`SELECT base, quote, rate::text AS rate, updated_at FROM fx_rates ORDER BY base, quote`)).rows;
+    return (await this.db.query(`SELECT base, quote, rate::text AS rate, source, updated_at FROM fx_rates ORDER BY base, quote`)).rows;
+  }
+
+  /** Removes a rate. For a manual rate this hands the pair back to the feed. */
+  async deleteRate(base: string, quote: string) {
+    const { rowCount } = await this.db.query(`DELETE FROM fx_rates WHERE base = $1 AND quote = $2`, [base, quote]);
+    if (!rowCount) throw new NotFoundException(`no exchange rate for ${base}/${quote}`);
+    return { deleted: `${base}/${quote}` };
   }
 
   async convert(input: FxTransferInput, clientKey: string, caller: Principal) {
@@ -72,12 +82,18 @@ export class FxService {
       // Exact decimal arithmetic in the database: amount (minor) x rate, adjusted for the
       // difference in minor-unit digits, rounded down.
       const { rows: [quote] } = await c.query(
-        `SELECT rate::text AS rate,
+        `SELECT rate::text AS rate, source, EXTRACT(EPOCH FROM now() - updated_at) / 3600 AS age_hours,
                 floor($1::numeric * rate * power(10::numeric, $2::int))::text AS converted
            FROM fx_rates WHERE base = $3 AND quote = $4`,
         [input.amount, digits(to.currency) - digits(from.currency), from.currency, to.currency],
       );
       if (!quote) throw new UnprocessableEntityException(`no exchange rate for ${from.currency}/${to.currency}`);
+      // A feed that stopped updating must not make us convert at an old price.
+      if (quote.source === 'feed' && this.maxFeedAgeHours > 0 && Number(quote.age_hours) > this.maxFeedAgeHours) {
+        throw new UnprocessableEntityException(
+          `the ${from.currency}/${to.currency} rate is ${Math.floor(Number(quote.age_hours))} hours old; conversions wait until the feed delivers a fresh one`,
+        );
+      }
       if (BigInt(quote.converted) < 1n) throw new UnprocessableEntityException('amount is too small to convert');
 
       const fxFrom = await this.ledger.systemAccount(c, 'fx', from.currency);

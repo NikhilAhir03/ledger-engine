@@ -5,4 +5,5 @@ resources:
   - namespace.yaml
   - postgres.yaml
   - kafka.yaml
+  - bank.yaml
   - app.yaml

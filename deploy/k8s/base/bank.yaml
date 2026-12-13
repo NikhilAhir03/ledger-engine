@@ -1,0 +1,58 @@
+# The mock bank: the payment provider as its own service, reached over HTTP.
+# In a real environment this is replaced by the provider; only BANK_URL and BANK_API_SECRET change.
+apiVersion: v1
+kind: Service
+metadata:
+  name: bank
+spec:
+  selector:
+    app: bank
+  ports:
+    - port: 4000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bank
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: bank
+  template:
+    metadata:
+      labels:
+        app: bank
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: bank
+          image: ledger-engine:local
+          command: ["node", "dist/mock-bank/main.js"]
+          ports:
+            - name: http
+              containerPort: 4000
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ledger-engine
+                  key: DATABASE_URL
+            - name: BANK_API_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: ledger-engine
+                  key: BANK_API_SECRET
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

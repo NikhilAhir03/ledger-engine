@@ -68,6 +68,7 @@ Two tests start their own API instance from the compiled code:
 ```bash
 npm run build
 npm run permissions-test   # runs next to a started API (own port)
+npm run fx-feed-test       # exchange-rate feed against a local stub (own port)
 npm run shutdown-test      # SIGTERM with 300 requests in flight (own port)
 npm run crash-test         # stop `npm run start:dev` first: it needs port 3000 to start and kill the API itself
 ```
@@ -104,10 +105,12 @@ curl localhost:3000/payouts/<payoutId>
 | GET | `/accounts/:id/entries` | Last 100 ledger entries |
 | POST | `/transfers` | Move money between two accounts (needs `Idempotency-Key`) |
 | POST | `/fx-transfers` | Convert between accounts of different currencies (needs `Idempotency-Key`) |
-| GET / PUT | `/fx-rates`, `/fx-rates/:base/:quote` | List rates; set a rate (admin) |
+| GET / PUT / DELETE | `/fx-rates`, `/fx-rates/:base/:quote` | List rates; set or remove a rate (admin) |
+| POST | `/fx-rates/refresh` | Fetch the rate feed now (admin) |
 | GET | `/system-accounts/:kind/:currency` | The `world`, `payouts-clearing` or `fx` account of a currency (admin) |
 | POST | `/payouts` | Start a payout (needs `Idempotency-Key`), returns 202 |
 | GET | `/payouts/:id` | Payout status: `RESERVED`, `SETTLED` or `REVERSED` |
+| POST | `/payouts/:id/retry` | Hand a parked payout back to the worker (admin) |
 | GET | `/read/accounts/:id/summary` | Balance and totals from the read model (eventually consistent) |
 | GET | `/read/accounts/:id/daily` | Credits and debits per day |
 | GET | `/read/status` | Read-side lag and a consistency check against the ledger |
@@ -165,7 +168,25 @@ fx:USD        ->  receiver (USD)      600 cents
   minor unit, so rounding never creates money. Amounts worth less than one minor unit are rejected.
 - Currencies with a different number of decimals are handled (Rs 100.00 at 1.8 becomes 180 yen).
 - All four accounts are locked up front in id order, so opposite conversions running at the same time cannot deadlock.
-- Rates are set through the API by an admin. There is no live rate feed.
+- Rates come from an admin (`PUT /fx-rates/...`) or from the rate feed below.
+
+### Exchange-rate feed
+
+```bash
+FX_FEED_URL=frankfurter FX_FEED_CURRENCIES=INR,USD,EUR FX_FEED_SPREAD_BPS=50 npm run start:dev
+```
+
+- `frankfurter` selects the public [Frankfurter](https://frankfurter.dev) API: European Central Bank reference rates,
+  free, no API key. They are published once per working day, so this is a daily reference rate, **not a live market quote**.
+  Any URL with `{base}` and `{quotes}` placeholders that answers in the same format works too.
+- Rates are refreshed at startup and every hour; `POST /fx-rates/refresh` (admin) fetches immediately.
+- `FX_FEED_SPREAD_BPS` takes a margin off every rate (50 = 0.5 %).
+- A rate set by hand is **pinned**: the feed does not overwrite it until it is deleted (`DELETE /fx-rates/:base/:quote`).
+- If the feed is down or sends nonsense, the previous rates stay. A feed rate older than `FX_RATE_MAX_AGE_HOURS`
+  (default 96, to cover weekends) is refused, so a dead feed can never make the system convert at an old price.
+
+`fx-feed-test` checks all of this against a local stub. CI also calls the real public feed once per run with the
+same parsing code; that step is allowed to fail, because a third-party outage should not break the build.
 
 ## Data retention
 
@@ -215,7 +236,31 @@ payout worker ── claims due payouts with a lease (FOR UPDATE SKIP LOCKED, lo
 | Worker crashes mid-call | The lease expires and another worker retries; settle/reverse re-check the status under a row lock, so they happen once |
 | Several workers | `FOR UPDATE SKIP LOCKED` claims; DB locks are never held across the network call |
 
-The bank is behind the `BankClient` interface. `FakeBankClient` simulates all of the failures above; a real provider client can replace it.
+### The bank
+
+The worker talks to the bank through the `BankClient` interface. Two implementations exist:
+
+| | When | What it is |
+|---|---|---|
+| `FakeBankClient` | default (`BANK_URL` not set) | The simulated bank inside the API process. Nothing extra to start |
+| `HttpBankClient` | `BANK_URL` is set | A bank behind HTTP, the way a real payment provider is reached |
+
+The HTTP client signs every request (HMAC-SHA256 over timestamp and body), sends the payout id as `Idempotency-Key`,
+and has a timeout that must be shorter than the payout lease. A `4xx` answer is a refusal and leads to a refund;
+`5xx`, `429`, timeouts and dropped connections are retried; `401`/`403` are treated as *our* problem and never cause a refund.
+
+The **mock bank** (`npm run start:bank`, port 4000) is the other side: a separate service that verifies the
+signature, deduplicates on the idempotency key and keeps its payments in its own tables. For a lost response it really
+pays and then drops the connection. The Docker and Kubernetes setups run it as its own container, so those CI jobs
+exercise the whole path over the network.
+
+**When the bank is down:** the payout is retried; when the retries are used up and the bank cannot even be asked
+for the status, the payout is parked (`payout.needs_reconciliation` on the dead-letter topic) and the money stays
+reserved. It is neither lost nor refunded blindly. Once the bank is back, an operator calls
+`POST /payouts/:id/retry` and the payout settles, paid exactly once. `bank-outage-test` stops the bank container and checks exactly this.
+
+There is no integration with a real payment provider: that needs a merchant account. A provider client would
+implement the same two methods as `HttpBankClient`.
 
 ## Read side (CQRS)
 
@@ -231,7 +276,7 @@ The bank is behind the `BankClient` interface. `FakeBankClient` simulates all of
 ## Run everything in Docker
 
 ```bash
-docker compose --profile app up -d --build --wait   # builds the image, runs migrations, starts the API on :3000
+docker compose --profile app up -d --build --wait   # builds the image, runs migrations, starts the API on :3000 and the mock bank
 ```
 
 The image is a two-stage build (compile, then production dependencies only), runs as the non-root `node` user,
@@ -253,6 +298,7 @@ API_KEY=kind-key PAYOUT_MAX_ATTEMPTS=4 npm run test:e2e:cluster   # the API is o
 
 What the manifests set up:
 
+- **The mock bank as its own Deployment**, reached by the API over HTTP.
 - **Two API replicas** behind one Service. The payout worker, outbox relay and read-model consumer run in every
   replica; they coordinate through `FOR UPDATE SKIP LOCKED`, leases and the Kafka consumer group.
 - **Migrations as an init container**, guarded by a database advisory lock so replicas that start together do not collide.
@@ -396,7 +442,7 @@ standard `OTEL_TRACES_SAMPLER` variables (CI samples 1 % plus every request that
 - **Read models in the same database, in separate tables.** Enough to show the pattern; in production they would move to their own store.
 - **Rebuild replays the `ledger.posted` rows of the outbox table.** That is why the cleanup job never deletes them.
 
-Not in scope: a real bank integration (the bank is simulated behind the `BankClient` interface), a live exchange-rate feed, and a deployment to a real cloud.
+Not in scope, because each needs an account with a third party: an integration with a real payment provider (the bank is a mock service behind the same HTTP client), live market exchange rates (the feed delivers daily reference rates), and a deployment to a real cloud (the Kubernetes setup is tested on a local cluster).
 
 ## Roadmap
 
@@ -410,5 +456,6 @@ Not in scope: a real bank integration (the bank is simulated behind the `BankCli
 - [x] Load test and crash-recovery test (`kill -9` under load)
 - [x] Container image, tested in CI
 - [x] API-key authentication, per-client permissions and retention cleanup
-- [x] Multiple currencies and conversion
+- [x] Multiple currencies, conversion and an exchange-rate feed
+- [x] Bank as a separate HTTP service, outage handling with operator retry
 - [x] Kubernetes manifests (two replicas), deployed and tested in CI

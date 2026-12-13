@@ -1,4 +1,4 @@
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { Principal, canAccess, scopedKey } from '../auth/principal';
 import { claimIdempotencyKey, hashRequest, rethrowExpiredKey, saveIdempotentResponse } from '../common/idempotency';
 import { DbService } from '../db/db.service';
@@ -58,6 +58,21 @@ export class PayoutsService {
     }).catch(rethrowExpiredKey);
     payoutsCreatedTotal.inc({ result: 'replayed' in result ? 'replayed' : 'reserved' });
     return result;
+  }
+
+  async retryParked(id: string) {
+    const { rows } = await this.db.query(
+      `UPDATE payouts
+          SET attempts = 0, next_attempt_at = now(), locked_until = NULL, updated_at = now(),
+              failure_reason = 'retry requested by an operator'
+        WHERE id = $1 AND status = 'RESERVED' AND next_attempt_at = 'infinity'
+        RETURNING ${PAYOUT_COLUMNS}`,
+      [id],
+    );
+    if (rows[0]) return rows[0];
+    const exists = await this.db.query(`SELECT 1 FROM payouts WHERE id = $1`, [id]);
+    if (!exists.rowCount) throw new NotFoundException('payout not found');
+    throw new ConflictException('this payout is not waiting for manual reconciliation');
   }
 
   async get(id: string, caller: Principal) {

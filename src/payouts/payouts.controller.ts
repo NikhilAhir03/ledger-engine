@@ -1,7 +1,8 @@
-import { BadRequestException, Body, Controller, Get, Headers, HttpCode, Inject, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, HttpCode, Param, ParseUUIDPipe, Post } from '@nestjs/common';
 import { IsInt, IsPositive, IsString, IsUUID, Length, Max, MaxLength } from 'class-validator';
 import { Caller, Principal, requireAdmin } from '../auth/principal';
-import { BANK_CLIENT, BankClient, FakeBankClient } from './bank.client';
+import { DbService } from '../db/db.service';
+import { SimulatedBank } from './simulated-bank';
 import { PayoutsService } from './payouts.service';
 
 class CreatePayoutDto {
@@ -15,7 +16,7 @@ class CreatePayoutDto {
 export class PayoutsController {
   constructor(
     private readonly payouts: PayoutsService,
-    @Inject(BANK_CLIENT) private readonly bank: BankClient,
+    private readonly db: DbService,
   ) {}
 
   /** 202: funds are reserved now; the bank transfer happens asynchronously. Poll GET /payouts/:id or consume Kafka events. */
@@ -31,11 +32,21 @@ export class PayoutsController {
     return this.payouts.get(id, caller);
   }
 
-  /** Debug view of what the simulated bank saw for a payout (used by the tests to prove no double payment). */
+  /**
+   * Hands a payout that is parked for manual reconciliation back to the worker, e.g. after a
+   * bank outage. Safe to repeat: the bank call is idempotent on the payout id. Admin only.
+   */
+  @Post('payouts/:id/retry')
+  @HttpCode(200)
+  retry(@Param('id', ParseUUIDPipe) id: string, @Caller() caller: Principal) {
+    requireAdmin(caller);
+    return this.payouts.retryParked(id);
+  }
+
+  /** What the simulated bank saw for a payout (the tests use it to prove no double payment). Admin only. */
   @Get('fake-bank/payments/:payoutId')
   fakeBankPayment(@Param('payoutId', ParseUUIDPipe) payoutId: string, @Caller() caller: Principal) {
     requireAdmin(caller);
-    if (!(this.bank instanceof FakeBankClient)) throw new BadRequestException('fake bank not in use');
-    return this.bank.inspect(payoutId);
+    return new SimulatedBank(this.db).inspect(payoutId);
   }
 }
