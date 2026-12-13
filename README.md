@@ -270,24 +270,36 @@ managed PostgreSQL and Kafka and change `DATABASE_URL` and `KAFKA_BROKERS`; that
 ## Load test
 
 `npm run load-test` drives the API with 50 connections, then checks that no request failed, the books balance
-and the read side caught up. Numbers from the CI run of commit `fddd4b8` (12 Dec 2026):
+and the read side caught up. CI runs it twice on every push. Numbers from the run of commit `7e1ac70` (13 Dec 2026):
+
+**Tracing off (the default configuration)**
 
 | Scenario | Requests/s | p50 | p97.5 | p99 | Failed |
 |---|---:|---:|---:|---:|---:|
-| Balance reads | 6,184 | 7 ms | 14 ms | 17 ms | 0 |
-| Transfers between random accounts | 903 | 53 ms | 83 ms | 90 ms | 0 |
-| Transfers out of one hot account | 287 | 175 ms | 214 ms | 232 ms | 0 |
+| Balance reads | 6,788 | 6 ms | 13 ms | 16 ms | 0 |
+| Transfers between random accounts | 620 | 77 ms | 128 ms | 153 ms | 0 |
+| Transfers out of one hot account | 252 | 200 ms | 332 ms | 371 ms | 0 |
 
-Read side: 23,802 events went through outbox, Kafka and the consumer. 276 were still in flight when the write
-load stopped, and all of them were applied 0.8 s later.
+**Tracing on, 1 % of requests sampled**
+
+| Scenario | Requests/s | p50 | p97.5 | p99 | Failed |
+|---|---:|---:|---:|---:|---:|
+| Balance reads | 3,704 | 12 ms | 23 ms | 27 ms | 0 |
+| Transfers between random accounts | 708 | 63 ms | 137 ms | 179 ms | 0 |
+| Transfers out of one hot account | 283 | 181 ms | 261 ms | 279 ms | 0 |
+
+Read side: about 20,000 events per run went through outbox, Kafka and the consumer. 242 were still in flight
+when the write load stopped, and all of them were applied within 0.3 s.
 
 How to read this:
 
-- It is **one API process on a shared 4-core GitHub runner**, together with PostgreSQL, Kafka, Prometheus, Grafana
-  and the load generator. Treat the numbers as a floor; they also vary between runs. Every CI run publishes its own
-  table in the job summary.
-- A transfer is about ten SQL statements in one transaction, so the single Node.js process is the limit.
-  The API keeps no state in memory, so more instances can run side by side.
+- It is **one API process on a shared 4-core GitHub runner**, together with PostgreSQL, Kafka, Prometheus, Grafana,
+  Jaeger and the load generator. Treat the numbers as a floor. They vary between runs by 20 % or more: in this run
+  transfers were faster *with* tracing, which is noise, not an effect. Every CI run publishes its own tables in the job summary.
+- Tracing has a real cost on cheap requests: balance reads lose almost half their throughput even at 1 % sampling,
+  because every request still passes through the instrumentation. That is why tracing is off by default.
+- A transfer is about a dozen SQL statements in one transaction, so the single Node.js process is the limit.
+  The API keeps no state in memory, so more instances can run side by side (the Kubernetes setup runs two).
 - The hot-account scenario is the worst case for row locks: every transfer waits for the same account row.
   That is the price of never overdrawing an account.
 
