@@ -1,5 +1,5 @@
 import { Module } from '@nestjs/common';
-import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
+import { APP_GUARD } from '@nestjs/core';
 import { AccountsController } from './accounts/accounts.controller';
 import { ApiKeyGuard } from './auth/api-key.guard';
 import { DbModule } from './db/db.module';
@@ -10,7 +10,6 @@ import { KafkaService } from './kafka/kafka.service';
 import { LedgerService } from './ledger/ledger.service';
 import { MaintenanceService } from './maintenance/maintenance.service';
 import { OpsController } from './observability/ops.controller';
-import { TraceRouteInterceptor } from './observability/trace-route.interceptor';
 import { OutboxRelay } from './outbox/outbox.relay';
 import { DbService } from './db/db.service';
 import { BANK_CLIENT, FakeBankClient, HttpBankClient } from './payouts/bank.client';
@@ -39,7 +38,6 @@ import { TransfersService } from './transfers/transfers.service';
     ProjectionConsumer,
     MaintenanceService,
     { provide: APP_GUARD, useClass: ApiKeyGuard },
-    { provide: APP_INTERCEPTOR, useClass: TraceRouteInterceptor },
 // BANK_URL set: talk to a bank over HTTP (the mock bank service, or a real provider behind the
     // same client). Not set: the simulated bank runs inside this process.
     {

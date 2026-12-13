@@ -1,13 +1,13 @@
 /**
  * OpenTelemetry bootstrap. Must be the first import of main.ts: it patches http and pg, which
- * only works before those modules are loaded. The HTTP span gets its route name from
- * TraceRouteInterceptor.
+ * only works before those modules are loaded.
  *
  * Tracing is off unless OTEL_EXPORTER_OTLP_ENDPOINT is set (e.g. http://localhost:4318).
  * Sampling follows the standard OTEL_TRACES_SAMPLER / OTEL_TRACES_SAMPLER_ARG variables.
  */
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { HttpInstrumentation } from '@opentelemetry/instrumentation-http';
+import { IncomingMessage } from 'http';
 import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
 import { NodeSDK } from '@opentelemetry/sdk-node';
 
@@ -23,6 +23,16 @@ if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT) {
       new HttpInstrumentation({
         // Scrapes and probes would drown the real traces.
         ignoreIncomingRequestHook: (req) => req.url === '/metrics' || (req.url ?? '').startsWith('/health/'),
+        // Name the server span after the matched route ("POST /transfers" instead of "POST").
+        // The route pattern is used, never the raw URL, so ids do not end up in span names.
+        // Done here and not in a NestJS interceptor: this costs nothing while tracing is off.
+        applyCustomAttributesOnSpan: (span, request) => {
+          const req = request as IncomingMessage & { route?: { path?: string } };
+          if (typeof req.route?.path === 'string') {
+            span.updateName(`${req.method} ${req.route.path}`);
+            span.setAttribute('http.route', req.route.path);
+          }
+        },
       }),
       // Only queries that belong to a trace; the background polls of the workers stay out.
       new PgInstrumentation({ requireParentSpan: true }),
