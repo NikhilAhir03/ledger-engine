@@ -1,12 +1,12 @@
 /**
- * OpenTelemetry bootstrap. Must be the first import of main.ts: it patches http, express and pg,
- * which only works before those modules are loaded.
+ * OpenTelemetry bootstrap. Must be the first import of main.ts: it patches http and pg, which
+ * only works before those modules are loaded. The HTTP span gets its route name from
+ * TraceRouteInterceptor.
  *
  * Tracing is off unless OTEL_EXPORTER_OTLP_ENDPOINT is set (e.g. http://localhost:4318).
  * Sampling follows the standard OTEL_TRACES_SAMPLER / OTEL_TRACES_SAMPLER_ARG variables.
  */
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
-import { ExpressInstrumentation } from '@opentelemetry/instrumentation-express';
 import { HttpInstrumentation } from '@opentelemetry/instrumentation-http';
 import { PgInstrumentation } from '@opentelemetry/instrumentation-pg';
 import { NodeSDK } from '@opentelemetry/sdk-node';
@@ -24,7 +24,6 @@ if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT) {
         // Scrapes and probes would drown the real traces.
         ignoreIncomingRequestHook: (req) => req.url === '/metrics' || (req.url ?? '').startsWith('/health/'),
       }),
-      new ExpressInstrumentation(),
       // Only queries that belong to a trace; the background polls of the workers stay out.
       new PgInstrumentation({ requireParentSpan: true }),
     ],

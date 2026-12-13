@@ -29,6 +29,8 @@ jobs:
 
       - run: npm ci
       - run: npm run typecheck
+      - name: README matches the code (environment variables, npm scripts, routes)
+        run: npm run docs-check
       - run: npm run build
       - run: npm run migrate
 

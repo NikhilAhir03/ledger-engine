@@ -114,6 +114,7 @@ curl localhost:3000/payouts/<payoutId>
 | GET | `/read/accounts/:id/summary` | Balance and totals from the read model (eventually consistent) |
 | GET | `/read/accounts/:id/daily` | Credits and debits per day |
 | GET | `/read/status` | Read-side lag and a consistency check against the ledger |
+| GET | `/fake-bank/payments/:payoutId` | What the simulated bank saw for a payout; used by the tests (admin) |
 | GET | `/health/live`, `/health/ready` | Liveness, and readiness (database reachable) |
 | GET | `/metrics` | Prometheus metrics |
 
@@ -396,6 +397,7 @@ npm run observability-check     # verifies the whole chain below
 | `outbox_unpublished_events`, `outbox_oldest_unpublished_age_seconds` | Outbox backlog. This is the alert for "Kafka is down or the relay is stuck" |
 | `outbox_published_events_total{topic}` | Events published; anything on the dead-letter topic deserves a look |
 | `payout_bank_calls_total{outcome}`, `payouts_finalized_total{status}` | Bank health and payout results, including `NEEDS_RECONCILIATION` |
+| `ledger_fx_transfers_total{pair}`, `fx_feed_last_success_timestamp_seconds`, `fx_feed_failures_total` | Conversions per currency pair, and whether the rate feed is alive |
 | `payouts_in_flight` | Payouts reserved but not finished; should return to 0 |
 | `projection_events_total{result}` | Read-model consumer throughput and skipped duplicates |
 | `pg_pool_connections{state}` | Pool saturation (`waiting` > 0 means requests queue for a connection) |
@@ -429,6 +431,46 @@ npm run tracing-check          # sends a transfer and a payout, then verifies th
 
 Jaeger UI: http://localhost:16686. Tracing is off unless `OTEL_EXPORTER_OTLP_ENDPOINT` is set; sampling uses the
 standard `OTEL_TRACES_SAMPLER` variables (CI samples 1 % plus every request that arrives with a sampled `traceparent`).
+
+## Configuration
+
+Everything is set through environment variables (or a `.env` file). All of them are optional.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DATABASE_URL` | `postgres://ledger:ledger@localhost:5432/ledger` | PostgreSQL connection |
+| `PORT` | `3000` | HTTP port of the API |
+| `PG_POOL_MAX` | `20` | Database connections per API process |
+| `PG_POOL_CONNECTION_TIMEOUT_MS` | `10000` | How long a request may wait for a free connection |
+| `SHUTDOWN_TIMEOUT_MS` | `25000` | Deadline for a graceful shutdown |
+| `API_KEYS` | empty (open API) | Admin keys `<secret>` and client keys `<client>:<secret>`, comma separated |
+| `KAFKA_ENABLED` | `true` | `false` runs with PostgreSQL only (events stay in the outbox) |
+| `KAFKA_BROKERS` | `localhost:9092` | Comma-separated broker list |
+| `KAFKA_REPLICATION_FACTOR` | `1` | Replication factor of the topics the API creates |
+| `KAFKA_SESSION_TIMEOUT_MS` | `30000` | How fast the consumer group replaces a dead consumer |
+| `OUTBOX_POLL_MS` | `500` | How often the relay looks for new events |
+| `PAYOUT_WORKER_ENABLED` | `true` | `false` stops this instance from processing payouts |
+| `PAYOUT_POLL_MS` | `250` | How often the worker looks for due payouts |
+| `PAYOUT_MAX_ATTEMPTS` | `5` | Bank calls per payout before giving up |
+| `PAYOUT_BACKOFF_BASE_MS` / `PAYOUT_BACKOFF_MAX_MS` | `1000` / `60000` | Exponential backoff between attempts |
+| `PAYOUT_LEASE_SECONDS` | `30` | How long a worker holds a payout while calling the bank |
+| `PAYOUT_BANK_TIMEOUT_MS` | `10000` | Timeout of one bank call; must be shorter than the lease |
+| `BANK_URL` | empty (in-process bank) | Base URL of a bank reached over HTTP |
+| `BANK_API_SECRET` | `dev-bank-secret` | Shared secret for signing bank requests |
+| `MOCK_BANK_PORT` | `4000` | Port of the mock bank service |
+| `FAKE_BANK_TRANSIENT_RATE` | `0` | Share of simulated bank calls that fail at random (0 to 1) |
+| `FX_FEED_URL` | empty (feed off) | `frankfurter`, or a URL with `{base}` and `{quotes}` |
+| `FX_FEED_CURRENCIES` | `INR,USD,EUR` | Currencies the feed keeps rates between |
+| `FX_FEED_SPREAD_BPS` | `0` | Margin taken off every feed rate, in basis points |
+| `FX_FEED_INTERVAL_MS` | `3600000` | How often the feed is fetched |
+| `FX_RATE_MAX_AGE_HOURS` | `96` | Feed rates older than this are refused (`0` = no limit) |
+| `MAINTENANCE_INTERVAL_MS` | `3600000` | How often old rows are cleaned up (`0` = never) |
+| `IDEMPOTENCY_RETENTION_HOURS` | `24` | How long idempotency keys are kept |
+| `OUTBOX_RETENTION_DAYS` | `7` | How long published events (except `ledger.posted`) are kept |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | empty (tracing off) | Where traces are sent, e.g. `http://localhost:4318` |
+| `OTEL_SERVICE_NAME` | `ledger-engine` | Service name shown in the trace viewer |
+
+`npm run docs-check` fails in CI if the code reads a variable, or serves a route, that this README does not mention.
 
 ## Design decisions
 

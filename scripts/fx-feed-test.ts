@@ -3,6 +3,8 @@
  *
  * Starts a stub rate server (same response shape as the public feed) and its own API instance
  * (port 3197) that reads from it, so the test is deterministic and needs no internet.
+ *
+ * It resets the INR, USD and EUR rates in the database it runs against (a development database).
  */
 import 'dotenv/config';
 import 'reflect-metadata';

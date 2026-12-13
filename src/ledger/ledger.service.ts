@@ -3,9 +3,6 @@ import { PoolClient } from 'pg';
 import { EVENTS_TOPIC } from '../kafka/kafka.service';
 import { currentTraceCarrier } from '../observability/trace';
 
-export const WORLD_ACCOUNT_ID = '00000000-0000-4000-8000-000000000001';
-export const PAYOUT_CLEARING_ACCOUNT_ID = '00000000-0000-4000-8000-000000000002';
-
 export const SYSTEM_ACCOUNT_KINDS = ['world', 'payouts-clearing', 'fx'] as const;
 export type SystemAccountKind = (typeof SYSTEM_ACCOUNT_KINDS)[number];
 

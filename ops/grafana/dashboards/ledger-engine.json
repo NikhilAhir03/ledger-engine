@@ -6,7 +6,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "time": {
     "from": "now-15m",
@@ -436,6 +436,38 @@
           },
           "expr": "nodejs_eventloop_lag_p99_seconds",
           "legendFormat": "lag"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Currency conversions",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 8,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops"
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (pair) (rate(ledger_fx_transfers_total[$__rate_interval]))",
+          "legendFormat": "{{pair}}"
         }
       ]
     }

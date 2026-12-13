@@ -1,11 +1,13 @@
 {
   "name": "ledger-engine",
   "version": "0.1.0",
+  "private": true,
   "description": "Double-entry payments ledger with idempotency keys, a transactional outbox, saga-based payouts and Kafka-fed read models (NestJS + PostgreSQL + Kafka)",
   "license": "MIT",
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.check.json",
+    "docs-check": "ts-node scripts/docs-check.ts",
     "start": "node dist/main.js",
     "start:bank": "node dist/mock-bank/main.js",
     "start:dev": "ts-node src/main.ts",
@@ -30,12 +32,11 @@
     "test:e2e:cluster": "npm run race-test && npm run payout-test && npm run maintenance-test && npm run fx-test && npm run read-side-check"
   },
   "dependencies": {
-    "@nestjs/common": "^10.4.0",
-    "@nestjs/core": "^10.4.0",
-    "@nestjs/platform-express": "^10.4.0",
+    "@nestjs/common": "^12.6.3",
+    "@nestjs/core": "^12.6.3",
+    "@nestjs/platform-express": "^12.6.3",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/exporter-trace-otlp-http": "^0.302.0",
-    "@opentelemetry/instrumentation-express": "^0.74.1",
     "@opentelemetry/instrumentation-http": "^0.302.0",
     "@opentelemetry/instrumentation-pg": "^0.79.1",
     "@opentelemetry/sdk-node": "^0.302.0",
@@ -52,7 +53,7 @@
     "@types/autocannon": "^7.12.7",
     "@types/node": "^22.20.8",
     "@types/pg": "^8.11.6",
-    "autocannon": "^7.15.0",
+    "autocannon": "^9.0.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.5.0"
   },
