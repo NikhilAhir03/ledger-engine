@@ -1,12 +1,14 @@
-import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common';
 import { Pool, PoolClient } from 'pg';
 
 @Injectable()
-export class DbService implements OnModuleDestroy {
+export class DbService implements OnApplicationShutdown {
   private readonly log = new Logger(DbService.name);
   readonly pool = new Pool({
     connectionString: process.env.DATABASE_URL ?? 'postgres://ledger:ledger@localhost:5432/ledger',
     max: Number(process.env.PG_POOL_MAX ?? 20),
+    // A request that cannot get a connection in time fails instead of waiting forever.
+    connectionTimeoutMillis: Number(process.env.PG_POOL_CONNECTION_TIMEOUT_MS ?? 10_000),
   });
 
   constructor() {
@@ -40,7 +42,17 @@ export class DbService implements OnModuleDestroy {
     }
   }
 
-  async onModuleDestroy() {
+  /**
+   * The pool is closed in the LAST shutdown phase (onApplicationShutdown), after the HTTP
+   * server stopped and finished its in-flight requests and after the workers stopped.
+   * Closing it earlier (onModuleDestroy) breaks requests that are still running, and a query
+   * that is queued for a connection at that moment would never return.
+   */
+  onApplicationShutdown() {
+    return this.close();
+  }
+
+  async close() {
     await this.pool.end();
   }
 }

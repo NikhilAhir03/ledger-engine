@@ -17,6 +17,7 @@
     "permissions-test": "ts-node scripts/permissions-test.ts",
     "read-side-check": "ts-node scripts/read-side-check.ts",
     "crash-test": "ts-node scripts/crash-test.ts",
+    "shutdown-test": "ts-node scripts/shutdown-test.ts",
     "load-test": "ts-node scripts/load-test.ts",
     "rebuild-read-model": "ts-node scripts/rebuild-read-model.ts",
     "observability-check": "ts-node scripts/observability-check.ts",

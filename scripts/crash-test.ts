@@ -206,7 +206,7 @@ async function main() {
   }
 
   await killServer();
-  await db.onModuleDestroy();
+  await db.close();
   log.end();
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILED (server log: ${LOG_FILE})`);
   process.exit(failures === 0 ? 0 : 1);

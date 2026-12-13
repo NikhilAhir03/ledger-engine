@@ -111,7 +111,7 @@ async function main() {
   const afterRebuild = await verify('after rebuild');
   if (before) check('rebuild produced exactly the same read model as live consumption', core(afterRebuild) === core(before), { before, afterRebuild });
 
-  await db.onModuleDestroy();
+  await db.close();
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);
 }

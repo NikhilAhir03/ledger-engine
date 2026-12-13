@@ -97,7 +97,7 @@ async function main() {
        SELECT e.transaction_id FROM entries e JOIN accounts a ON a.id = e.account_id
         GROUP BY e.transaction_id HAVING count(DISTINCT a.currency) > 1) t`)).rows[0].n === 0);
 
-  await db.onModuleDestroy();
+  await db.close();
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);
 }

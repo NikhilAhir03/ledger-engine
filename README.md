@@ -68,6 +68,7 @@ Two tests start their own API instance from the compiled code:
 ```bash
 npm run build
 npm run permissions-test   # runs next to a started API (own port)
+npm run shutdown-test      # SIGTERM with 300 requests in flight (own port)
 npm run crash-test         # stop `npm run start:dev` first: it needs port 3000 to start and kill the API itself
 ```
 
@@ -307,6 +308,18 @@ they repeat a request with the same `Idempotency-Key` until they get an answer. 
 This test found a real bug during development: two concurrent payouts of the same account deadlocked,
 because the account row was locked with `FOR UPDATE` after the payout insert had taken a key-share lock on it.
 The fix (`FOR NO KEY UPDATE`) and a regression test are in the repository.
+
+## Graceful shutdown
+
+On `SIGTERM` the API stops its workers, stops accepting requests, finishes the requests it already has,
+closes the database pool and exits. `npm run shutdown-test` sends `SIGTERM` while 300 transfers are in flight and
+checks that the process exits on its own, that no request is answered with a server error, and that every
+acknowledged transfer was applied.
+
+The load test found a real bug here: the database pool used to be closed in the first shutdown phase. Requests
+that were still running then failed, and a query that was waiting for a connection at that moment never returned,
+so the process did not exit at all. The pool is now closed in the last phase, a waiting query times out
+(`PG_POOL_CONNECTION_TIMEOUT_MS`), and a deadline (`SHUTDOWN_TIMEOUT_MS`, 25 s) ends the process if a shutdown ever gets stuck.
 
 ## Observability
 

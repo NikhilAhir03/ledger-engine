@@ -11,7 +11,7 @@ async function main() {
     const { events, applied } = await new ProjectionService(db).rebuild();
     console.log(`read models rebuilt from ${events} events (${applied} postings applied) in ${Date.now() - started}ms`);
   } finally {
-    await db.onModuleDestroy();
+    await db.close();
   }
 }
 

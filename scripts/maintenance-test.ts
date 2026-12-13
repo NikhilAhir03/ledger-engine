@@ -82,7 +82,7 @@ async function main() {
   await new ProjectionService(db).rebuild();
   check('read models rebuilt after the cleanup still match the ledger', (await get('/read/status')).mismatchedAccounts === 0);
 
-  await db.onModuleDestroy();
+  await db.close();
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);
 }

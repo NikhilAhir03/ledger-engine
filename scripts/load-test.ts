@@ -128,9 +128,10 @@ async function main() {
     drain,
   ].join('\n');
   console.log('\n' + table);
-  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### Load test\n\n${table}\n`);
+  const title = `Load test${process.env.LOAD_LABEL ? `: ${process.env.LOAD_LABEL}` : ''}`;
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### ${title}\n\n${table}\n\n`);
 
-  await db.onModuleDestroy();
+  await db.close();
   console.log(failures === 0 ? '\nALL PASSED' : `\n${failures} FAILED`);
   process.exit(failures === 0 ? 0 : 1);
 }

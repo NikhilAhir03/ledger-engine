@@ -65,10 +65,32 @@ jobs:
       - name: One trace covers HTTP, SQL, outbox, Kafka and the consumer
         run: npm run tracing-check
 
-      - name: Load test (results are in the job summary)
+      - name: Load test with tracing on (results are in the job summary)
         run: npm run load-test
         env:
           LOAD_DURATION_S: "10"
+          LOAD_LABEL: "tracing on, 1 % of requests sampled"
+
+      - name: Restart the API without tracing (the default configuration)
+        run: |
+          pkill -f "node dist/main.js"
+          for i in $(seq 1 30); do pgrep -f "node dist/main.js" > /dev/null || break; sleep 1; done
+          ! pgrep -f "node dist/main.js" > /dev/null   # SIGTERM must be enough
+          env -u OTEL_EXPORTER_OTLP_ENDPOINT node dist/main.js > app.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf localhost:3000/health/ready > /dev/null && exit 0
+            sleep 1
+          done
+          echo "API did not start"; cat app.log; exit 1
+
+      - name: Load test with tracing off
+        run: npm run load-test
+        env:
+          LOAD_DURATION_S: "10"
+          LOAD_LABEL: "tracing off (default)"
+
+      - name: Graceful shutdown test (SIGTERM with 300 requests in flight)
+        run: npm run shutdown-test
 
       - name: Crash-recovery test (kill -9 under load, three times)
         run: |
