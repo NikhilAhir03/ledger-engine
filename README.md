@@ -317,38 +317,40 @@ managed PostgreSQL and Kafka and change `DATABASE_URL` and `KAFKA_BROKERS`; that
 ## Load test
 
 `npm run load-test` drives the API with 50 connections, then checks that no request failed, the books balance
-and the read side caught up. CI runs it twice on every push. Numbers from the run of commit `7e1ac70` (13 Dec 2026):
+and the read side caught up. CI runs it twice on every push. Numbers from the run of commit `dfdf384` (13 Dec 2026):
 
 **Tracing off (the default configuration)**
 
 | Scenario | Requests/s | p50 | p97.5 | p99 | Failed |
 |---|---:|---:|---:|---:|---:|
-| Balance reads | 6,788 | 6 ms | 13 ms | 16 ms | 0 |
-| Transfers between random accounts | 620 | 77 ms | 128 ms | 153 ms | 0 |
-| Transfers out of one hot account | 252 | 200 ms | 332 ms | 371 ms | 0 |
+| Balance reads | 6,822 | 6 ms | 12 ms | 14 ms | 0 |
+| Transfers between random accounts | 664 | 72 ms | 119 ms | 148 ms | 0 |
+| Transfers out of one hot account | 248 | 214 ms | 303 ms | 317 ms | 0 |
 
 **Tracing on, 1 % of requests sampled**
 
 | Scenario | Requests/s | p50 | p97.5 | p99 | Failed |
 |---|---:|---:|---:|---:|---:|
-| Balance reads | 3,704 | 12 ms | 23 ms | 27 ms | 0 |
-| Transfers between random accounts | 708 | 63 ms | 137 ms | 179 ms | 0 |
-| Transfers out of one hot account | 283 | 181 ms | 261 ms | 279 ms | 0 |
+| Balance reads | 4,736 | 9 ms | 17 ms | 20 ms | 0 |
+| Transfers between random accounts | 856 | 55 ms | 90 ms | 127 ms | 0 |
+| Transfers out of one hot account | 296 | 173 ms | 231 ms | 257 ms | 0 |
 
-Read side: about 20,000 events per run went through outbox, Kafka and the consumer. 242 were still in flight
-when the write load stopped, and all of them were applied within 0.3 s.
+Read side: about 20,000 events per run went through outbox, Kafka and the consumer. Fewer than 300 were still in
+flight when the write load stopped, and all of them were applied within 0.8 s.
 
 How to read this:
 
 - It is **one API process on a shared 4-core GitHub runner**, together with PostgreSQL, Kafka, Prometheus, Grafana,
   Jaeger and the load generator. Treat the numbers as a floor. They vary between runs by 20 % or more: in this run
   transfers were faster *with* tracing, which is noise, not an effect. Every CI run publishes its own tables in the job summary.
-- Tracing has a real cost on cheap requests: balance reads lose almost half their throughput even at 1 % sampling,
+- Tracing has a real cost on cheap requests: balance reads lose about a third of their throughput even at 1 % sampling,
   because every request still passes through the instrumentation. That is why tracing is off by default.
 - A transfer is about a dozen SQL statements in one transaction, so the single Node.js process is the limit.
   The API keeps no state in memory, so more instances can run side by side (the Kubernetes setup runs two).
 - The hot-account scenario is the worst case for row locks: every transfer waits for the same account row.
   That is the price of never overdrawing an account.
+- These tables caught a regression during development: a global NestJS interceptor that only renamed trace spans
+  cut read throughput by roughly a third, with tracing switched off. The renaming now happens inside the tracing hook.
 
 ## Crash recovery
 
