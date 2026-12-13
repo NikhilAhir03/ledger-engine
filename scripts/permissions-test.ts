@@ -10,7 +10,7 @@ import { randomUUID } from 'crypto';
 import { join } from 'path';
 
 const PORT = 3199;
-const BASE = `http://localhost:${PORT}`;
+const BASE = `http://127.0.0.1:${PORT}`;
 const WORLD = '00000000-0000-4000-8000-000000000001';
 const KEYS = { admin: 'root-secret', alice: 'alice-secret', bob: 'bob-secret' };
 

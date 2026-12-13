@@ -34,11 +34,14 @@ async function main() {
     const res = await call('POST', '/payouts', body, key);
     check(`${s.name}: accepted with 202`, res.status === 202, res);
     created.push({ ...s, id: res.body.id, key, body });
+    if (created.length === 1) {
+      // Checked after the first payout only: it can never be refunded, so the balance cannot
+      // change again no matter how fast the worker is. (A rejected payout may already be
+      // refunded a few milliseconds after it was accepted.)
+      const reserved = (await call('GET', `/accounts/${alice.id}`)).body.balance;
+      check('funds are reserved before the request returns (10000 - 1000)', reserved === '9000', reserved);
+    }
   }
-
-  // Funds are reserved immediately: 10000 - 7200 = 2800 available.
-  const afterReserve = (await call('GET', `/accounts/${alice.id}`)).body.balance;
-  check('funds reserved immediately', afterReserve === '2800', afterReserve);
 
   const tooBig = await call('POST', '/payouts', { accountId: alice.id, amount: 1_000_000, currency: 'INR', destination: 'upi:x' }, randomUUID());
   check('payout above balance rejected synchronously (422)', tooBig.status === 422, tooBig);

@@ -11,7 +11,7 @@ import 'dotenv/config';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-const API = process.env.BASE_URL ?? `http://localhost:${process.env.PORT ?? 3000}`;
+const API = process.env.BASE_URL ?? `http://127.0.0.1:${process.env.PORT ?? 3000}`;
 const PROM = process.env.PROMETHEUS_URL ?? 'http://localhost:9090';
 const GRAFANA = process.env.GRAFANA_URL ?? 'http://localhost:3001';
 

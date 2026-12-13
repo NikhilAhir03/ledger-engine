@@ -9,7 +9,7 @@
  *   HTTP request -> payout worker (another process loop, later in time) -> bank -> settle
  */
 import { randomBytes, randomUUID } from 'crypto';
-import { call, get } from './lib/api';
+import { BASE, authHeaders, call, get } from './lib/api';
 
 const JAEGER = process.env.JAEGER_URL ?? 'http://localhost:16686';
 const WORLD = '00000000-0000-4000-8000-000000000001';
@@ -24,13 +24,13 @@ interface JaegerSpan { spanID: string; operationName: string; references: Array<
 
 async function traced(path: string, body: unknown) {
   const traceId = randomBytes(16).toString('hex');
-  const res = await fetch(`${process.env.BASE_URL ?? `http://localhost:${process.env.PORT ?? 3000}`}${path}`, {
+  const res = await fetch(BASE + path, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
       'idempotency-key': randomUUID(),
       traceparent: `00-${traceId}-${randomBytes(8).toString('hex')}-01`, // sampled
-      ...(process.env.API_KEY ? { authorization: `Bearer ${process.env.API_KEY}` } : {}),
+      ...authHeaders,
     },
     body: JSON.stringify(body),
   });

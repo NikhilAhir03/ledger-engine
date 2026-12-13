@@ -19,7 +19,7 @@ import { DbService } from '../src/db/db.service';
 import { authHeaders, get } from './lib/api';
 
 const PORT = Number(process.env.PORT ?? 3000);
-const BASE = `http://localhost:${PORT}`;
+const BASE = `http://127.0.0.1:${PORT}`;
 const WORLD = '00000000-0000-4000-8000-000000000001';
 const KILLS = Number(process.env.CRASH_TEST_KILLS ?? 3);
 const FUNDING = 1_000_000;
