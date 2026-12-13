@@ -2,7 +2,7 @@ import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nest
 import { PoolClient } from 'pg';
 import { DbService } from '../db/db.service';
 import { DLQ_TOPIC } from '../kafka/kafka.service';
-import { LedgerService, PAYOUT_CLEARING_ACCOUNT_ID, WORLD_ACCOUNT_ID } from '../ledger/ledger.service';
+import { LedgerService } from '../ledger/ledger.service';
 import { bankCallsTotal, payoutsFinalizedTotal } from '../observability/metrics';
 import { TraceCarrier, withSpanFrom } from '../observability/trace';
 import { BANK_CLIENT, BankClient, PermanentBankError, TransientBankError } from './bank.client';
@@ -132,8 +132,8 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
     const done = await this.db.tx(async (c) => {
       if (!(await this.lockIfReserved(c, p.id))) return false;
       await this.ledger.post(c, {
-        fromAccountId: PAYOUT_CLEARING_ACCOUNT_ID,
-        toAccountId: WORLD_ACCOUNT_ID,
+        fromAccountId: await this.ledger.systemAccount(c, 'payouts-clearing', p.currency),
+        toAccountId: await this.ledger.systemAccount(c, 'world', p.currency),
         amount: p.amount,
         currency: p.currency,
         reference: `payout:${p.id}:settle`,
@@ -158,7 +158,7 @@ export class PayoutWorker implements OnModuleInit, OnModuleDestroy {
     const done = await this.db.tx(async (c) => {
       if (!(await this.lockIfReserved(c, p.id))) return false;
       await this.ledger.post(c, {
-        fromAccountId: PAYOUT_CLEARING_ACCOUNT_ID,
+        fromAccountId: await this.ledger.systemAccount(c, 'payouts-clearing', p.currency),
         toAccountId: p.account_id,
         amount: p.amount,
         currency: p.currency,

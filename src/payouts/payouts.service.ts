@@ -1,7 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { Principal, canAccess, scopedKey } from '../auth/principal';
 import { claimIdempotencyKey, hashRequest, rethrowExpiredKey, saveIdempotentResponse } from '../common/idempotency';
 import { DbService } from '../db/db.service';
-import { LedgerService, PAYOUT_CLEARING_ACCOUNT_ID } from '../ledger/ledger.service';
+import { LedgerService } from '../ledger/ledger.service';
 import { payoutsCreatedTotal } from '../observability/metrics';
 import { currentTraceCarrier } from '../observability/trace';
 
@@ -23,8 +24,12 @@ export class PayoutsService {
   ) {}
 
   /** Saga step 1: reserve the funds and record the payout, atomically. The worker does the rest. */
-  async create(input: PayoutInput, idempotencyKey: string) {
+  async create(input: PayoutInput, clientKey: string, caller: Principal) {
+    const idempotencyKey = scopedKey(caller, clientKey);
     const result = await this.db.tx(async (c) => {
+      const { rows: [account] } = await c.query(`SELECT owner FROM accounts WHERE id = $1`, [input.accountId]);
+      if (!account) throw new NotFoundException('account not found');
+      if (!canAccess(caller, account.owner)) throw new ForbiddenException('you can only pay out from your own accounts');
       const { replay } = await claimIdempotencyKey(c, idempotencyKey, hashRequest('payout', input));
       if (replay) return replay;
 
@@ -36,7 +41,7 @@ export class PayoutsService {
       );
       await this.ledger.post(c, {
         fromAccountId: input.accountId,
-        toAccountId: PAYOUT_CLEARING_ACCOUNT_ID,
+        toAccountId: await this.ledger.systemAccount(c, 'payouts-clearing', currency),
         amount: input.amount,
         currency,
         reference: `payout:${payout.id}:reserve`,
@@ -55,9 +60,14 @@ export class PayoutsService {
     return result;
   }
 
-  async get(id: string) {
-    const { rows } = await this.db.query(`SELECT ${PAYOUT_COLUMNS} FROM payouts WHERE id = $1`, [id]);
-    if (!rows[0]) throw new NotFoundException('payout not found');
-    return rows[0];
+  async get(id: string, caller: Principal) {
+    const { rows } = await this.db.query(
+      `SELECT ${PAYOUT_COLUMNS}, (SELECT owner FROM accounts a WHERE a.id = payouts.account_id) AS owner
+         FROM payouts WHERE id = $1`,
+      [id],
+    );
+    if (!rows[0] || !canAccess(caller, rows[0].owner)) throw new NotFoundException('payout not found');
+    const { owner: _owner, ...payout } = rows[0];
+    return payout;
   }
 }

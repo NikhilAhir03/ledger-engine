@@ -3,6 +3,8 @@ import { APP_GUARD } from '@nestjs/core';
 import { AccountsController } from './accounts/accounts.controller';
 import { ApiKeyGuard } from './auth/api-key.guard';
 import { DbModule } from './db/db.module';
+import { FxController } from './fx/fx.controller';
+import { FxService } from './fx/fx.service';
 import { KafkaService } from './kafka/kafka.service';
 import { LedgerService } from './ledger/ledger.service';
 import { MaintenanceService } from './maintenance/maintenance.service';
@@ -20,10 +22,11 @@ import { TransfersService } from './transfers/transfers.service';
 
 @Module({
   imports: [DbModule],
-  controllers: [AccountsController, TransfersController, PayoutsController, ReadModelController, OpsController],
+  controllers: [AccountsController, TransfersController, PayoutsController, FxController, ReadModelController, OpsController],
   providers: [
     LedgerService,
     TransfersService,
+    FxService,
     PayoutsService,
     PayoutWorker,
     KafkaService,

@@ -1,5 +1,6 @@
 import { BadRequestException, Body, Controller, Headers, HttpCode, Post } from '@nestjs/common';
 import { IsInt, IsOptional, IsPositive, IsString, IsUUID, Length, Max, MaxLength } from 'class-validator';
+import { Caller, Principal } from '../auth/principal';
 import { TransfersService } from './transfers.service';
 
 class TransferDto {
@@ -16,10 +17,10 @@ export class TransfersController {
 
   @Post()
   @HttpCode(201)
-  create(@Body() dto: TransferDto, @Headers('idempotency-key') key?: string) {
+  create(@Body() dto: TransferDto, @Caller() caller: Principal, @Headers('idempotency-key') key?: string) {
     if (!key || key.length > 200) {
       throw new BadRequestException('Idempotency-Key header is required (max 200 chars)');
     }
-    return this.transfers.transfer(dto, key);
+    return this.transfers.transfer(dto, key, caller);
   }
 }

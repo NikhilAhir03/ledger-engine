@@ -16,6 +16,12 @@ export const transfersTotal = new Counter({
   labelNames: ['result'],
 });
 
+export const fxTransfersTotal = new Counter({
+  name: 'ledger_fx_transfers_total',
+  help: 'Committed currency conversions',
+  labelNames: ['pair', 'result'],
+});
+
 export const payoutsCreatedTotal = new Counter({
   name: 'payouts_created_total',
   help: 'Accepted payout requests',

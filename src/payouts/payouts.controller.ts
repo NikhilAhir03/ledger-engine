@@ -1,5 +1,6 @@
 import { BadRequestException, Body, Controller, Get, Headers, HttpCode, Inject, Param, ParseUUIDPipe, Post } from '@nestjs/common';
 import { IsInt, IsPositive, IsString, IsUUID, Length, Max, MaxLength } from 'class-validator';
+import { Caller, Principal, requireAdmin } from '../auth/principal';
 import { BANK_CLIENT, BankClient, FakeBankClient } from './bank.client';
 import { PayoutsService } from './payouts.service';
 
@@ -20,19 +21,20 @@ export class PayoutsController {
   /** 202: funds are reserved now; the bank transfer happens asynchronously. Poll GET /payouts/:id or consume Kafka events. */
   @Post('payouts')
   @HttpCode(202)
-  create(@Body() dto: CreatePayoutDto, @Headers('idempotency-key') key?: string) {
+  create(@Body() dto: CreatePayoutDto, @Caller() caller: Principal, @Headers('idempotency-key') key?: string) {
     if (!key || key.length > 200) throw new BadRequestException('Idempotency-Key header is required (max 200 chars)');
-    return this.payouts.create(dto, key);
+    return this.payouts.create(dto, key, caller);
   }
 
   @Get('payouts/:id')
-  get(@Param('id', ParseUUIDPipe) id: string) {
-    return this.payouts.get(id);
+  get(@Param('id', ParseUUIDPipe) id: string, @Caller() caller: Principal) {
+    return this.payouts.get(id, caller);
   }
 
   /** Debug view of what the simulated bank saw for a payout (used by the tests to prove no double payment). */
   @Get('fake-bank/payments/:payoutId')
-  fakeBankPayment(@Param('payoutId', ParseUUIDPipe) payoutId: string) {
+  fakeBankPayment(@Param('payoutId', ParseUUIDPipe) payoutId: string, @Caller() caller: Principal) {
+    requireAdmin(caller);
     if (!(this.bank instanceof FakeBankClient)) throw new BadRequestException('fake bank not in use');
     return this.bank.inspect(payoutId);
   }

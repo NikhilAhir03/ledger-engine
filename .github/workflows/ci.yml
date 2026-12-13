@@ -49,6 +49,10 @@ jobs:
         run: npm run projection-test
       - name: Retention cleanup test
         run: npm run maintenance-test
+      - name: Currency conversion test
+        run: npm run fx-test
+      - name: Per-client permissions test
+        run: npm run permissions-test
 
       - name: Events really are in Kafka
         run: |
@@ -115,6 +119,7 @@ jobs:
           npm run payout-test
           npm run projection-test
           npm run maintenance-test
+          npm run fx-test
 
       - name: Image runs as non-root and stops cleanly
         run: |
@@ -184,3 +189,64 @@ jobs:
           kubectl -n ledger describe pods | tail -n 120
           kubectl -n ledger logs -l app=ledger-engine --all-containers --tail 150 || true
           kubectl -n ledger logs -l app=kafka --tail 50 || true
+
+  # The same code and test scripts on Windows, from PowerShell, against the PostgreSQL that
+  # ships with the runner. Windows runners cannot start Linux containers, so Kafka is switched
+  # off here; everything that needs Kafka is covered by the Linux jobs.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      KAFKA_ENABLED: "false"
+      PAYOUT_MAX_ATTEMPTS: "4"
+      PAYOUT_BACKOFF_BASE_MS: "100"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Start PostgreSQL and create the database
+        run: |
+          $service = Get-Service -Name 'postgresql*'
+          Set-Service -InputObject $service -StartupType Manual
+          Start-Service -InputObject $service
+          $env:PGPASSWORD = 'root'
+          & "$env:PGBIN\psql.exe" -U postgres -v ON_ERROR_STOP=1 -c "CREATE USER ledger WITH PASSWORD 'ledger' SUPERUSER"
+          & "$env:PGBIN\psql.exe" -U postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE ledger OWNER ledger"
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm run migrate
+
+      - name: Start API
+        run: |
+          Start-Process node -ArgumentList 'dist/main.js' -RedirectStandardOutput app.log -RedirectStandardError app.err.log -NoNewWindow
+          for ($i = 0; $i -lt 60; $i++) {
+            try { Invoke-WebRequest http://localhost:3000/health/ready -UseBasicParsing | Out-Null; exit 0 } catch { Start-Sleep -Seconds 1 }
+          }
+          Write-Host 'API did not start'; Get-Content app.log, app.err.log; exit 1
+
+      - run: npm run race-test
+      - run: npm run payout-test
+      - run: npm run projection-test
+      - run: npm run maintenance-test
+      - run: npm run fx-test
+      - run: npm run permissions-test
+
+      - name: Stop API
+        run: |
+          Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
+            Where-Object { $_.CommandLine -like '*dist/main.js*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+      - run: npm run crash-test
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          if (Test-Path app.log) { Get-Content app.log -Tail 100 }
+          if (Test-Path app.err.log) { Get-Content app.err.log -Tail 100 }
+          $crash = Join-Path $env:TEMP 'ledger-crash-test-server.log'
+          if (Test-Path $crash) { Get-Content $crash -Tail 100 }

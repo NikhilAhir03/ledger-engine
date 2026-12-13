@@ -34,6 +34,8 @@ Built with **NestJS, TypeScript, PostgreSQL and Kafka**.
 | Duplicate or out-of-order events | Consumers dedupe on event id inside the same transaction as their updates; projections only add, so order does not matter |
 | Process crash at any point | Every step is a database transaction or an idempotent retry; verified by killing the API with `kill -9` under load |
 | Unauthenticated access | API keys (`API_KEYS`), compared in constant time; health checks and metrics stay open |
+| One client touching another client's money | Accounts have an owner; a client key can only read and debit its own accounts, and only an admin key can use system accounts |
+| Mixing currencies | A transaction never mixes currencies; a conversion is two postings through per-currency fx accounts, rounded down |
 | Tables growing forever | Hourly cleanup of expired idempotency keys and old published events; a retry after expiry gets 409, never a second execution |
 | Float rounding | Money is stored as `BIGINT` minor units (paise) |
 
@@ -57,17 +59,20 @@ npm run race-test         # 600 concurrent requests: no double spend, retries de
 npm run payout-test       # payout saga: success, flaky bank, rejection, bank down, lost response
 npm run projection-test   # read models through Kafka, redelivery, rebuild
 npm run maintenance-test  # retention cleanup, late retries are refused
+npm run fx-test           # currency conversion, rounding, concurrent opposite conversions
 npm run load-test         # throughput and latency, then consistency checks
 ```
 
-The crash test starts and kills the API itself, so stop `npm run start:dev` first:
+Two tests start their own API instance from the compiled code:
 
 ```bash
-npm run build && npm run crash-test
+npm run build
+npm run permissions-test   # runs next to a started API (own port)
+npm run crash-test         # stop `npm run start:dev` first: it needs port 3000 to start and kill the API itself
 ```
 
 No `.env` file is needed: the defaults match `docker-compose.yml`. To change something, copy `.env.example` to `.env`.
-The same commands work in PowerShell, bash and zsh.
+The same commands work in PowerShell, bash and zsh; CI runs the tests on Linux and on Windows.
 
 Look at the events in Kafka:
 
@@ -97,6 +102,9 @@ curl localhost:3000/payouts/<payoutId>
 | GET | `/accounts/:id` | Balance (write side, strongly consistent) |
 | GET | `/accounts/:id/entries` | Last 100 ledger entries |
 | POST | `/transfers` | Move money between two accounts (needs `Idempotency-Key`) |
+| POST | `/fx-transfers` | Convert between accounts of different currencies (needs `Idempotency-Key`) |
+| GET / PUT | `/fx-rates`, `/fx-rates/:base/:quote` | List rates; set a rate (admin) |
+| GET | `/system-accounts/:kind/:currency` | The `world`, `payouts-clearing` or `fx` account of a currency (admin) |
 | POST | `/payouts` | Start a payout (needs `Idempotency-Key`), returns 202 |
 | GET | `/payouts/:id` | Payout status: `RESERVED`, `SETTLED` or `REVERSED` |
 | GET | `/read/accounts/:id/summary` | Balance and totals from the read model (eventually consistent) |
@@ -105,19 +113,58 @@ curl localhost:3000/payouts/<payoutId>
 | GET | `/health/live`, `/health/ready` | Liveness, and readiness (database reachable) |
 | GET | `/metrics` | Prometheus metrics |
 
-## Authentication
+## Authentication and permissions
 
-Set `API_KEYS` to a comma-separated list of keys to switch authentication on. Clients then send
-`Authorization: Bearer <key>` (or `X-API-Key: <key>`); everything else gets `401`.
-`/health/*` and `/metrics` stay open for the orchestrator and Prometheus.
-Without `API_KEYS` the API is open, which keeps local development simple.
+`API_KEYS` is a comma-separated list. Each entry is one of:
+
+| Entry | Meaning |
+|---|---|
+| `<secret>` | **Admin key**: full access, including system accounts, exchange rates and `/read/status` |
+| `<client>:<secret>` | **Client key**: only the accounts that client owns |
 
 ```bash
-API_KEYS=my-secret-key npm run start:dev
-API_KEY=my-secret-key npm run test:e2e      # the test scripts send the key from API_KEY
+API_KEYS=root-secret,alice:alice-secret,bob:bob-secret npm run start:dev
+curl -H 'Authorization: Bearer alice-secret' localhost:3000/accounts/<id>     # or: -H 'X-API-Key: alice-secret'
 ```
 
-This is one shared secret per client. There are no per-user permissions: every valid key may use every account.
+What a client key can do:
+
+- create accounts (they belong to that client) and read them: balance, entries, read model, payouts;
+- move money **out of its own accounts only**: transfers, conversions and payouts. Paying *into* someone else's account is allowed;
+- nothing on other clients' accounts: reads answer `404` (as if the account did not exist), writes answer `403`;
+- nothing on system accounts. Deposits debit the `world` account, so only an admin key can make them.
+
+Idempotency keys are private per client: two clients can use the same key without seeing each other's responses.
+`/health/*` and `/metrics` need no key. Without `API_KEYS` the API is open and every caller is admin, which keeps
+local development simple; the test scripts send the key from `API_KEY`.
+
+## Currencies and conversion
+
+Every account has one currency, and a transaction never mixes currencies. System accounts exist per currency and
+are created on first use: `world:<CUR>` (deposits and settled payouts), `payouts-clearing:<CUR>` and `fx:<CUR>`.
+
+```bash
+# admin: 1 INR buys 0.012 USD (each direction has its own rate)
+curl -X PUT localhost:3000/fx-rates/INR/USD -H 'content-type: application/json' -d '{"rate":"0.012"}'
+
+# convert Rs 500.00 from an INR account into a USD account -> $6.00
+curl -X POST localhost:3000/fx-transfers -H 'content-type: application/json' -H 'idempotency-key: fx-1' \
+  -d '{"fromAccountId":"<inr account>","toAccountId":"<usd account>","amount":50000}'
+```
+
+A conversion is two postings in one database transaction, each balanced in its own currency:
+
+```
+sender (INR)  ->  fx:INR            50000 paise
+fx:USD        ->  receiver (USD)      600 cents
+```
+
+- The `fx:<CUR>` balances are the house's position: how much of each currency was bought and sold.
+- The converted amount is computed with exact decimal arithmetic in PostgreSQL and **rounded down** to a whole
+  minor unit, so rounding never creates money. Amounts worth less than one minor unit are rejected.
+- Currencies with a different number of decimals are handled (Rs 100.00 at 1.8 becomes 180 yen).
+- All four accounts are locked up front in id order, so opposite conversions running at the same time cannot deadlock.
+- Rates are set through the API by an admin. There is no live rate feed.
 
 ## Data retention
 
@@ -136,6 +183,7 @@ or payout still prevents a second execution.
 |---|---|---|
 | `ledger.posted` | `ledger.events` | Every posting (the accounting fact; read models are built from this) |
 | `transfer.completed` | `ledger.events` | A transfer request succeeded |
+| `fx.converted` | `ledger.events` | A currency conversion succeeded |
 | `payout.reserved` / `payout.settled` / `payout.reversed` | `ledger.events` | Payout state changes |
 | `payout.dead_lettered` | `ledger.payouts.dlq` | Retries were exhausted and the payout was refunded |
 | `payout.needs_reconciliation` | `ledger.payouts.dlq` | The bank's answer is unknown; a person has to look |
@@ -323,7 +371,7 @@ standard `OTEL_TRACES_SAMPLER` variables (CI samples 1 % plus every request that
 - **Read models in the same database, in separate tables.** Enough to show the pattern; in production they would move to their own store.
 - **Rebuild replays the `ledger.posted` rows of the outbox table.** That is why the cleanup job never deletes them.
 
-Not in scope: per-user permissions, currency conversion (accounts of different currencies never mix), a real bank integration.
+Not in scope: a real bank integration (the bank is simulated behind the `BankClient` interface), a live exchange-rate feed, and a deployment to a real cloud.
 
 ## Roadmap
 
@@ -336,5 +384,6 @@ Not in scope: per-user permissions, currency conversion (accounts of different c
 - [x] Distributed tracing across the outbox, Kafka and the payout worker
 - [x] Load test and crash-recovery test (`kill -9` under load)
 - [x] Container image, tested in CI
-- [x] API-key authentication and retention cleanup
+- [x] API-key authentication, per-client permissions and retention cleanup
+- [x] Multiple currencies and conversion
 - [x] Kubernetes manifests (two replicas), deployed and tested in CI

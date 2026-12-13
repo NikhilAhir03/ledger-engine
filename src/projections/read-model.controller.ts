@@ -1,4 +1,5 @@
 import { Controller, Get, NotFoundException, Param, ParseUUIDPipe } from '@nestjs/common';
+import { Caller, Principal, canAccess, requireAdmin } from '../auth/principal';
 import { DbService } from '../db/db.service';
 import { EVENTS_TOPIC, KafkaService } from '../kafka/kafka.service';
 import { ProjectionConsumer } from './projection.consumer';
@@ -13,8 +14,14 @@ export class ReadModelController {
     private readonly consumer: ProjectionConsumer,
   ) {}
 
+  private async assertAccess(id: string, caller: Principal) {
+    const { rows } = await this.db.query(`SELECT owner FROM accounts WHERE id = $1`, [id]);
+    if (!rows[0] || !canAccess(caller, rows[0].owner)) throw new NotFoundException('account not found');
+  }
+
   @Get('accounts/:id/summary')
-  async summary(@Param('id', ParseUUIDPipe) id: string) {
+  async summary(@Param('id', ParseUUIDPipe) id: string, @Caller() caller: Principal) {
+    await this.assertAccess(id, caller);
     const { rows } = await this.db.query(
       `SELECT account_id, currency, balance::text AS balance, credits_total::text AS credits_total,
               debits_total::text AS debits_total, entry_count, last_posted_at, updated_at
@@ -26,7 +33,8 @@ export class ReadModelController {
   }
 
   @Get('accounts/:id/daily')
-  async daily(@Param('id', ParseUUIDPipe) id: string) {
+  async daily(@Param('id', ParseUUIDPipe) id: string, @Caller() caller: Principal) {
+    await this.assertAccess(id, caller);
     const { rows } = await this.db.query(
       `SELECT to_char(day, 'YYYY-MM-DD') AS day, credits::text AS credits, debits::text AS debits, entry_count
          FROM rm_account_daily WHERE account_id = $1 ORDER BY day DESC LIMIT 90`,
@@ -37,7 +45,8 @@ export class ReadModelController {
 
   /** Lag and consistency of the read side. mismatchedAccounts must be 0 whenever pendingEvents is 0. */
   @Get('status')
-  async status() {
+  async status(@Caller() caller: Principal) {
+    requireAdmin(caller);
     const { rows: [r] } = await this.db.query(
       `SELECT
          (SELECT count(*) FROM outbox WHERE published_at IS NULL)::int AS unpublished_events,

@@ -6,6 +6,9 @@ import { currentTraceCarrier } from '../observability/trace';
 export const WORLD_ACCOUNT_ID = '00000000-0000-4000-8000-000000000001';
 export const PAYOUT_CLEARING_ACCOUNT_ID = '00000000-0000-4000-8000-000000000002';
 
+export const SYSTEM_ACCOUNT_KINDS = ['world', 'payouts-clearing', 'fx'] as const;
+export type SystemAccountKind = (typeof SYSTEM_ACCOUNT_KINDS)[number];
+
 export interface Posting {
   fromAccountId: string;
   toAccountId: string;
@@ -85,6 +88,33 @@ export class LedgerService {
       payload: posted,
     });
     return posted;
+  }
+
+  /**
+   * The system account of a kind for one currency, created on first use:
+   *   world            the outside world (deposits come from it, settled payouts go to it)
+   *   payouts-clearing holds reserved money while a payout is with the bank
+   *   fx               the conversion position of that currency
+   */
+  async systemAccount(c: PoolClient, kind: SystemAccountKind, currency: string): Promise<string> {
+    const code = `${kind}:${currency}`;
+    const find = () => c.query(`SELECT id FROM accounts WHERE system_code = $1`, [code]);
+    const existing = await find();
+    if (existing.rows[0]) return existing.rows[0].id;
+    await c.query(
+      `INSERT INTO accounts (name, currency, allow_negative, system_code) VALUES ($1, $2, $3, $1)
+       ON CONFLICT (system_code) DO NOTHING`,
+      [code, currency, kind !== 'payouts-clearing'],
+    );
+    return (await find()).rows[0].id;
+  }
+
+  /**
+   * Locks several accounts in id order. Needed before a transaction makes more than one
+   * posting: taking all locks up front in one global order is what prevents deadlocks.
+   */
+  async lockAccounts(c: PoolClient, ids: string[]) {
+    await c.query(`SELECT id FROM accounts WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE`, [ids]);
   }
 
   async emit(c: PoolClient, e: OutboxEvent) {

@@ -1,31 +1,45 @@
 import { CanActivate, ExecutionContext, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import { createHash, timingSafeEqual } from 'crypto';
+import { ADMIN, Principal } from './principal';
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest();
 
 /**
- * API-key authentication. Keys come from API_KEYS (comma separated); clients send
- * `Authorization: Bearer <key>` or `X-API-Key: <key>`.
+ * API-key authentication. API_KEYS is a comma-separated list; each entry is either
+ *   <secret>             an admin key: full access, including system accounts
+ *   <client>:<secret>    a client key: only the accounts that client owns
+ * Clients send `Authorization: Bearer <secret>` or `X-API-Key: <secret>`.
  * Health checks and /metrics stay open for the orchestrator and Prometheus.
- * Without API_KEYS the API is open, which is the default for local development.
+ * Without API_KEYS the API is open and every caller is admin (local development).
  */
 @Injectable()
 export class ApiKeyGuard implements CanActivate {
-  private readonly keys = (process.env.API_KEYS ?? '')
+  private readonly keys: Array<{ hash: Buffer; principal: Principal }> = (process.env.API_KEYS ?? '')
     .split(',')
-    .map((k) => k.trim())
+    .map((entry) => entry.trim())
     .filter(Boolean)
-    .map(sha256);
+    .map((entry) => {
+      const colon = entry.indexOf(':');
+      return colon === -1
+        ? { hash: sha256(entry), principal: ADMIN }
+        : { hash: sha256(entry.slice(colon + 1)), principal: { id: entry.slice(0, colon), admin: false } };
+    });
 
   constructor() {
+    const clients = this.keys.filter((k) => !k.principal.admin).length;
     new Logger(ApiKeyGuard.name).log(
-      this.keys.length ? `API-key authentication is on (${this.keys.length} key(s))` : 'API-key authentication is off (API_KEYS not set)',
+      this.keys.length
+        ? `API-key authentication is on (${this.keys.length - clients} admin key(s), ${clients} client key(s))`
+        : 'API-key authentication is off (API_KEYS not set); every caller is admin',
     );
   }
 
   canActivate(context: ExecutionContext): boolean {
-    if (this.keys.length === 0) return true;
-    const req = context.switchToHttp().getRequest<{ path: string; headers: Record<string, string | string[] | undefined> }>();
+    const req = context.switchToHttp().getRequest<{ path: string; headers: Record<string, string | string[] | undefined>; principal?: Principal }>();
+    if (this.keys.length === 0) {
+      req.principal = ADMIN;
+      return true;
+    }
     if (req.path === '/metrics' || req.path.startsWith('/health/')) return true;
 
     const authorization = req.headers['authorization'];
@@ -36,7 +50,11 @@ export class ApiKeyGuard implements CanActivate {
     if (typeof presented === 'string') {
       // Compare hashes in constant time, so response timing does not reveal how much of a key matched.
       const hash = sha256(presented);
-      if (this.keys.some((key) => timingSafeEqual(key, hash))) return true;
+      const match = this.keys.find((key) => timingSafeEqual(key.hash, hash));
+      if (match) {
+        req.principal = match.principal;
+        return true;
+      }
     }
     throw new UnauthorizedException('missing or invalid API key');
   }

@@ -1,4 +1,5 @@
-import { Injectable } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { Principal, canAccess, scopedKey } from '../auth/principal';
 import { claimIdempotencyKey, hashRequest, rethrowExpiredKey, saveIdempotentResponse } from '../common/idempotency';
 import { DbService } from '../db/db.service';
 import { LedgerService } from '../ledger/ledger.service';
@@ -19,8 +20,12 @@ export class TransfersService {
     private readonly ledger: LedgerService,
   ) {}
 
-  async transfer(input: TransferInput, idempotencyKey: string) {
+  async transfer(input: TransferInput, clientKey: string, caller: Principal) {
+    const idempotencyKey = scopedKey(caller, clientKey);
     const result = await this.db.tx(async (c) => {
+      const { rows: [from] } = await c.query(`SELECT owner FROM accounts WHERE id = $1`, [input.fromAccountId]);
+      if (!from) throw new NotFoundException('account not found');
+      if (!canAccess(caller, from.owner)) throw new ForbiddenException('you can only move money out of your own accounts');
       const { replay } = await claimIdempotencyKey(c, idempotencyKey, hashRequest('transfer', input));
       if (replay) return replay;
 
