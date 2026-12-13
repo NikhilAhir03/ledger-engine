@@ -1,0 +1,109 @@
+# Development credentials. Replace this secret in every real environment.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ledger-engine
+stringData:
+  DATABASE_URL: postgres://ledger:ledger@postgres:5432/ledger
+  API_KEYS: ""
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledger-engine
+spec:
+  selector:
+    app: ledger-engine
+  ports:
+    - port: 3000
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledger-engine
+spec:
+  # The API is stateless. The payout worker, the outbox relay and the read-model consumer
+  # run in every replica and coordinate through row locks and the Kafka consumer group.
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ledger-engine
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: ledger-engine
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "3000"
+        prometheus.io/path: /metrics
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      initContainers:
+        # Migrations take an advisory lock, so replicas starting together do not collide.
+        - name: migrate
+          image: ledger-engine:local
+          command: ["node", "dist/migrate.js"]
+          envFrom:
+            - secretRef:
+                name: ledger-engine
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      containers:
+        - name: api
+          image: ledger-engine:local
+          ports:
+            - name: http
+              containerPort: 3000
+          envFrom:
+            - secretRef:
+                name: ledger-engine
+          env:
+            - name: KAFKA_BROKERS
+              value: kafka:9092
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+          lifecycle:
+            preStop:
+              # Give the Service time to stop routing to this pod before shutdown begins.
+              exec:
+                command: ["sleep", "5"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ledger-engine
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: ledger-engine

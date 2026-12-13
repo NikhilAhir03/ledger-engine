@@ -125,3 +125,62 @@ jobs:
       - name: Logs on failure
         if: failure()
         run: docker compose --profile app logs --tail 200
+
+  kubernetes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PAYOUT_MAX_ATTEMPTS: "4"   # must match the kind overlay, the payout test counts bank calls
+      API_KEY: kind-key
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Create a Kubernetes cluster (kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: kind
+          config: deploy/k8s/overlays/kind/cluster.yaml
+
+      - name: Build the image and load it into the cluster
+        run: |
+          docker build -t ledger-engine:local .
+          kind load docker-image ledger-engine:local
+
+      - name: Deploy (PostgreSQL, Kafka, two API replicas)
+        run: |
+          kubectl apply -k deploy/k8s/overlays/kind
+          kubectl -n ledger rollout status statefulset/postgres --timeout=240s
+          kubectl -n ledger rollout status statefulset/kafka --timeout=240s
+          kubectl -n ledger rollout status deployment/ledger-engine --timeout=240s
+          test "$(kubectl -n ledger get deployment ledger-engine -o jsonpath='{.status.readyReplicas}')" = "2"
+
+      - run: npm ci
+      - name: Tests against the cluster (requests are spread over both replicas)
+        run: npm run test:e2e:cluster
+
+      - name: Both replicas handled requests
+        run: |
+          for pod in $(kubectl -n ledger get pods -l app=ledger-engine -o name); do
+            n=$(kubectl -n ledger exec "$pod" -c api -- wget -qO- http://localhost:3000/metrics | grep -c '^http_request_duration_seconds_count{.*route="/transfers"')
+            echo "$pod: $n transfer series"
+            test "$n" -ge 1
+          done
+
+      - name: Rolling restart completes and the API stays consistent
+        run: |
+          kubectl -n ledger rollout restart deployment/ledger-engine
+          kubectl -n ledger rollout status deployment/ledger-engine --timeout=240s
+          npm run race-test
+          npm run read-side-check
+
+      - name: Logs on failure
+        if: failure()
+        run: |
+          kubectl -n ledger get pods -o wide
+          kubectl -n ledger describe pods | tail -n 120
+          kubectl -n ledger logs -l app=ledger-engine --all-containers --tail 150 || true
+          kubectl -n ledger logs -l app=kafka --tail 50 || true

@@ -1,0 +1,48 @@
+# Overlay for a local kind cluster: exposes the API and the database on the host,
+# switches authentication on and uses fast payout retries for the tests.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+patches:
+  - target:
+      kind: Service
+      name: ledger-engine
+    patch: |
+      - op: add
+        path: /spec/type
+        value: NodePort
+      - op: add
+        path: /spec/ports/0/nodePort
+        value: 30080
+  - target:
+      kind: Service
+      name: postgres
+    patch: |
+      - op: add
+        path: /spec/type
+        value: NodePort
+      - op: add
+        path: /spec/ports/0/nodePort
+        value: 30432
+  - target:
+      kind: Secret
+      name: ledger-engine
+    patch: |
+      - op: replace
+        path: /stringData/API_KEYS
+        value: kind-key
+  - target:
+      kind: Deployment
+      name: ledger-engine
+    patch: |
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: PAYOUT_MAX_ATTEMPTS
+          value: "4"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: PAYOUT_BACKOFF_BASE_MS
+          value: "100"

@@ -13,12 +13,14 @@
     "payout-test": "ts-node scripts/payout-test.ts",
     "projection-test": "ts-node scripts/projection-test.ts",
     "maintenance-test": "ts-node scripts/maintenance-test.ts",
+    "read-side-check": "ts-node scripts/read-side-check.ts",
     "crash-test": "ts-node scripts/crash-test.ts",
     "load-test": "ts-node scripts/load-test.ts",
     "rebuild-read-model": "ts-node scripts/rebuild-read-model.ts",
     "observability-check": "ts-node scripts/observability-check.ts",
     "tracing-check": "ts-node scripts/tracing-check.ts",
-    "test:e2e": "npm run race-test && npm run payout-test && npm run projection-test && npm run maintenance-test"
+    "test:e2e": "npm run race-test && npm run payout-test && npm run projection-test && npm run maintenance-test",
+    "test:e2e:cluster": "npm run race-test && npm run payout-test && npm run maintenance-test && npm run read-side-check"
   },
   "dependencies": {
     "@nestjs/common": "^10.4.0",

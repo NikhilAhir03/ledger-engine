@@ -189,6 +189,35 @@ The image is a two-stage build (compile, then production dependencies only), run
 has a health check on `/health/ready` and shuts down cleanly on `SIGTERM` (in-flight work is finished first).
 CI builds this image and runs the tests against the container.
 
+## Deploy to Kubernetes
+
+`deploy/k8s` contains Kustomize manifests: a `base` for any cluster and an overlay for a local [kind](https://kind.sigs.k8s.io) cluster.
+
+```bash
+kind create cluster --config deploy/k8s/overlays/kind/cluster.yaml
+docker build -t ledger-engine:local . && kind load docker-image ledger-engine:local
+kubectl apply -k deploy/k8s/overlays/kind
+kubectl -n ledger rollout status deployment/ledger-engine
+
+API_KEY=kind-key PAYOUT_MAX_ATTEMPTS=4 npm run test:e2e:cluster   # the API is on http://localhost:3000
+```
+
+What the manifests set up:
+
+- **Two API replicas** behind one Service. The payout worker, outbox relay and read-model consumer run in every
+  replica; they coordinate through `FOR UPDATE SKIP LOCKED`, leases and the Kafka consumer group.
+- **Migrations as an init container**, guarded by a database advisory lock so replicas that start together do not collide.
+- **Readiness and liveness probes**, rolling updates with `maxUnavailable: 0`, a `preStop` pause so in-flight requests
+  finish, and a PodDisruptionBudget.
+- **Hardened pods**: non-root user, read-only root filesystem, no privilege escalation, all capabilities dropped.
+- Configuration and credentials in a Secret (the base contains development values; replace them).
+
+CI creates a kind cluster on every push, deploys these manifests, runs the tests through the Service, checks that
+both replicas served requests, performs a rolling restart and verifies the data again.
+
+The in-cluster PostgreSQL and Redpanda are single-node and meant for development. For a cloud environment use a
+managed PostgreSQL and Kafka and change `DATABASE_URL` and `KAFKA_BROKERS`; that part has not been deployed or tested here.
+
 ## Load test
 
 `npm run load-test` drives the API with 50 connections, then checks that no request failed, the books balance
@@ -308,4 +337,4 @@ Not in scope: per-user permissions, currency conversion (accounts of different c
 - [x] Load test and crash-recovery test (`kill -9` under load)
 - [x] Container image, tested in CI
 - [x] API-key authentication and retention cleanup
-- [ ] Infrastructure as code for a cloud deployment
+- [x] Kubernetes manifests (two replicas), deployed and tested in CI
