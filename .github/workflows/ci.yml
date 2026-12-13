@@ -221,27 +221,30 @@ jobs:
       - run: npm run build
       - run: npm run migrate
 
-      - name: Start API
+      # One step on purpose: a Windows runner stops background processes when a step ends.
+      - name: Start the API and run the tests from PowerShell
         run: |
-          Start-Process node -ArgumentList 'dist/main.js' -RedirectStandardOutput app.log -RedirectStandardError app.err.log -NoNewWindow
-          for ($i = 0; $i -lt 60; $i++) {
-            try { Invoke-WebRequest http://localhost:3000/health/ready -UseBasicParsing | Out-Null; exit 0 } catch { Start-Sleep -Seconds 1 }
+          function Run([string]$script) {
+            Write-Host "::group::npm run $script"
+            npm run $script
+            if ($LASTEXITCODE -ne 0) { throw "npm run $script failed" }
+            Write-Host "::endgroup::"
           }
-          Write-Host 'API did not start'; Get-Content app.log, app.err.log; exit 1
-
-      - run: npm run race-test
-      - run: npm run payout-test
-      - run: npm run projection-test
-      - run: npm run maintenance-test
-      - run: npm run fx-test
-      - run: npm run permissions-test
-
-      - name: Stop API
-        run: |
-          Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" |
-            Where-Object { $_.CommandLine -like '*dist/main.js*' } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-      - run: npm run crash-test
+          $api = Start-Process node -ArgumentList 'dist/main.js' -RedirectStandardOutput app.log -RedirectStandardError app.err.log -NoNewWindow -PassThru
+          $ready = $false
+          for ($i = 0; $i -lt 60 -and -not $ready; $i++) {
+            try { Invoke-WebRequest http://localhost:3000/health/ready -UseBasicParsing | Out-Null; $ready = $true } catch { Start-Sleep -Seconds 1 }
+          }
+          if (-not $ready) { throw 'API did not start' }
+          Run race-test
+          Run payout-test
+          Run projection-test
+          Run maintenance-test
+          Run fx-test
+          Run permissions-test
+          # The crash test starts and kills its own API instance on the same port.
+          Stop-Process -Id $api.Id -Force
+          Run crash-test
 
       - name: Logs on failure
         if: failure()
