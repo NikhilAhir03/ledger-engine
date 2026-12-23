@@ -23,7 +23,8 @@ export class ReadModelController {
   async summary(@Param('id', ParseUUIDPipe) id: string, @Caller() caller: Principal) {
     await this.assertAccess(id, caller);
     const { rows } = await this.db.query(
-      `SELECT account_id, currency, balance::text AS balance, credits_total::text AS credits_total,
+      `SELECT account_id, currency, balance::text AS balance, held::text AS held,
+              (balance - held)::text AS available, credits_total::text AS credits_total,
               debits_total::text AS debits_total, entry_count, last_posted_at, updated_at
          FROM rm_account_balances WHERE account_id = $1`,
       [id],
@@ -55,7 +56,7 @@ export class ReadModelController {
              AND NOT EXISTS (SELECT 1 FROM processed_events p WHERE p.consumer = $2 AND p.event_id = o.id))::int AS pending_events,
          (SELECT count(*) FROM accounts a
             LEFT JOIN rm_account_balances b ON b.account_id = a.id
-           WHERE a.balance <> COALESCE(b.balance, 0))::int AS mismatched_accounts`,
+           WHERE a.balance <> COALESCE(b.balance, 0) OR a.held <> COALESCE(b.held, 0))::int AS mismatched_accounts`,
       [EVENTS_TOPIC, PROJECTION_CONSUMER],
     );
     return {

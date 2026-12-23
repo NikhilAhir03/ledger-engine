@@ -55,6 +55,8 @@ jobs:
         run: npm run fx-test
       - name: Per-client permissions test
         run: npm run permissions-test
+      - name: Payment holds test (two replicas, races, expiry, half-way failures, kill -9)
+        run: npm run hold-test
       - name: Exchange-rate feed test (against a local stub)
         run: npm run fx-feed-test
       - name: The real public rate feed answers in the expected format
@@ -279,6 +281,7 @@ jobs:
           Run maintenance-test
           Run fx-test
           Run permissions-test
+          Run hold-test
           # The crash test starts and kills its own API instance on the same port.
           Stop-Process -Id $api.Id -Force
           Run crash-test

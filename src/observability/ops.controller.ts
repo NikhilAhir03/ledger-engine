@@ -2,7 +2,7 @@ import { Controller, Get, Header, OnApplicationShutdown, ServiceUnavailableExcep
 import { register } from 'prom-client';
 import { DbService } from '../db/db.service';
 import { shutdownTracing } from '../tracing';
-import { outboxOldestAge, outboxUnpublished, payoutsInFlight, pgPoolConnections } from './metrics';
+import { holdsActive, outboxOldestAge, outboxUnpublished, payoutsInFlight, pgPoolConnections } from './metrics';
 
 @Controller()
 export class OpsController implements OnApplicationShutdown {
@@ -42,11 +42,13 @@ export class OpsController implements OnApplicationShutdown {
       const { rows: [r] } = await this.db.query(
         `SELECT (SELECT count(*) FROM outbox WHERE published_at IS NULL)::int AS unpublished,
                 COALESCE((SELECT EXTRACT(EPOCH FROM now() - min(created_at)) FROM outbox WHERE published_at IS NULL), 0)::float AS oldest_age,
-                (SELECT count(*) FROM payouts WHERE status = 'RESERVED')::int AS in_flight`,
+                (SELECT count(*) FROM payouts WHERE status = 'RESERVED')::int AS in_flight,
+                (SELECT count(*) FROM holds WHERE status = 'ACTIVE')::int AS holds_active`,
       );
       outboxUnpublished.set(r.unpublished);
       outboxOldestAge.set(r.oldest_age);
       payoutsInFlight.set(r.in_flight);
+      holdsActive.set(r.holds_active);
     } catch {
       // Database down: still serve the process metrics; /health/ready reports the outage.
     }
