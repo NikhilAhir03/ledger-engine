@@ -5,6 +5,12 @@ import { EVENTS_TOPIC } from '../kafka/kafka.service';
 
 export const PROJECTION_CONSUMER = 'account-projection';
 
+const HOLD_EVENTS = ['hold.created', 'hold.captured', 'hold.released', 'hold.expired'];
+export const isHoldEvent = (type: string) => HOLD_EVENTS.includes(type);
+
+/** The events the read models are built from. A rebuild replays them, so the cleanup job must keep them. */
+export const PROJECTED_EVENTS = ['ledger.posted', ...HOLD_EVENTS];
+
 export interface LedgerEvent {
   eventId: string;
   type: string;
@@ -13,7 +19,7 @@ export interface LedgerEvent {
 }
 
 export interface ApplyCounts {
-  applied: number;   // ledger.posted events that changed the read model
+  applied: number;   // ledger.posted and hold.* events that changed the read model
   duplicate: number; // events seen before (redelivery); skipped
   ignored: number;   // other event types; recorded as processed, no effect on these read models
 }
@@ -21,7 +27,7 @@ export interface ApplyCounts {
 const byString = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
- * Builds the account read models from `ledger.posted` events.
+ * Builds the account read models: balances and totals from `ledger.posted`, held money from `hold.*`.
  *
  * Two properties make this safe with at-least-once, possibly out-of-order delivery:
  *  - idempotent: event ids are inserted into processed_events in the same transaction
@@ -53,7 +59,12 @@ export class ProjectionService {
     );
     const fresh = new Set<string>(rows.map((r) => String(r.event_id)));
 
-    const balances = new Map<string, { currency: string; balance: bigint; credits: bigint; debits: bigint; entries: number; last: string }>();
+    const balances = new Map<string, { currency: string; balance: bigint; held: bigint; credits: bigint; debits: bigint; entries: number; last: string | null }>();
+    const balanceOf = (accountId: string, currency: string) => {
+      const b = balances.get(accountId) ?? { currency, balance: 0n, held: 0n, credits: 0n, debits: 0n, entries: 0, last: null };
+      balances.set(accountId, b);
+      return b;
+    };
     const daily = new Map<string, { accountId: string; day: string; credits: bigint; debits: bigint; entries: number }>();
 
     for (const event of events) {
@@ -61,12 +72,18 @@ export class ProjectionService {
         counts.duplicate++; // processed earlier, or a second copy inside this batch
         continue;
       }
+      const d = event.data;
+      if (isHoldEvent(event.type)) {
+        counts.applied++;
+        // Not a posting: totals, entry count and the daily statement stay as they are.
+        balanceOf(d.from_account_id, d.currency).held += BigInt(d.heldDelta);
+        continue;
+      }
       if (event.type !== 'ledger.posted') {
         counts.ignored++;
         continue;
       }
       counts.applied++;
-      const d = event.data;
       const amount = BigInt(d.amount);
       const postedAt = String(d.createdAt); // ISO-8601 UTC
       const day = postedAt.slice(0, 10);
@@ -74,13 +91,12 @@ export class ProjectionService {
         const credit = delta > 0n ? delta : 0n;
         const debit = delta < 0n ? -delta : 0n;
 
-        const b = balances.get(accountId) ?? { currency: d.currency, balance: 0n, credits: 0n, debits: 0n, entries: 0, last: postedAt };
+        const b = balanceOf(accountId, d.currency);
         b.balance += delta;
         b.credits += credit;
         b.debits += debit;
         b.entries += 1;
-        if (postedAt > b.last) b.last = postedAt;
-        balances.set(accountId, b);
+        if (b.last === null || postedAt > b.last) b.last = postedAt;
 
         const key = `${accountId}|${day}`;
         const s = daily.get(key) ?? { accountId, day, credits: 0n, debits: 0n, entries: 0 };
@@ -96,17 +112,18 @@ export class ProjectionService {
       const b = accounts.map((id) => balances.get(id)!);
       await c.query(
         `INSERT INTO rm_account_balances AS r
-                (account_id, currency, balance, credits_total, debits_total, entry_count, last_posted_at)
-         SELECT account_id, currency, balance, credits, debits, entries, last_posted_at
-           FROM unnest($1::uuid[], $2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::int[], $7::timestamptz[])
-                WITH ORDINALITY AS t(account_id, currency, balance, credits, debits, entries, last_posted_at, n)
+                (account_id, currency, balance, credits_total, debits_total, entry_count, last_posted_at, held)
+         SELECT account_id, currency, balance, credits, debits, entries, last_posted_at, held
+           FROM unnest($1::uuid[], $2::text[], $3::bigint[], $4::bigint[], $5::bigint[], $6::int[], $7::timestamptz[], $8::bigint[])
+                WITH ORDINALITY AS t(account_id, currency, balance, credits, debits, entries, last_posted_at, held, n)
           ORDER BY n
          ON CONFLICT (account_id) DO UPDATE SET
                 balance        = r.balance + EXCLUDED.balance,
                 credits_total  = r.credits_total + EXCLUDED.credits_total,
                 debits_total   = r.debits_total + EXCLUDED.debits_total,
                 entry_count    = r.entry_count + EXCLUDED.entry_count,
-                last_posted_at = GREATEST(r.last_posted_at, EXCLUDED.last_posted_at),
+                last_posted_at = GREATEST(r.last_posted_at, EXCLUDED.last_posted_at), -- ignores NULL
+                held           = r.held + EXCLUDED.held,
                 updated_at     = now()`,
         [
           accounts,
@@ -116,6 +133,7 @@ export class ProjectionService {
           b.map((x) => x.debits.toString()),
           b.map((x) => x.entries),
           b.map((x) => x.last),
+          b.map((x) => x.held.toString()),
         ],
       );
 

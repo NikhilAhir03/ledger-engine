@@ -6,6 +6,9 @@ import { DbModule } from './db/db.module';
 import { FxController } from './fx/fx.controller';
 import { FxFeedService } from './fx/fx-feed';
 import { FxService } from './fx/fx.service';
+import { HoldExpiryWorker } from './holds/hold-expiry.worker';
+import { HoldsController } from './holds/holds.controller';
+import { HoldsService } from './holds/holds.service';
 import { KafkaService } from './kafka/kafka.service';
 import { LedgerService } from './ledger/ledger.service';
 import { MaintenanceService } from './maintenance/maintenance.service';
@@ -24,10 +27,12 @@ import { TransfersService } from './transfers/transfers.service';
 
 @Module({
   imports: [DbModule],
-  controllers: [AccountsController, TransfersController, PayoutsController, FxController, ReadModelController, OpsController],
+  controllers: [AccountsController, TransfersController, HoldsController, PayoutsController, FxController, ReadModelController, OpsController],
   providers: [
     LedgerService,
     TransfersService,
+    HoldsService,
+    HoldExpiryWorker,
     FxService,
     FxFeedService,
     PayoutsService,

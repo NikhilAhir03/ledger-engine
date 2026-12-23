@@ -1,13 +1,15 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { DbService } from '../db/db.service';
+import { PROJECTED_EVENTS } from '../projections/projection.service';
 
 /**
  * Deletes rows that are no longer needed, so the tables do not grow forever.
  *
  *  - idempotency keys older than IDEMPOTENCY_RETENTION_HOURS (default 24). A retry that arrives
  *    later is still refused: the unique key on the transaction / payout turns it into a 409.
- *  - published outbox events older than OUTBOX_RETENTION_DAYS (default 7), except `ledger.posted`.
- *    Those are the event log the read models are rebuilt from; they grow with the ledger itself.
+ *  - published outbox events older than OUTBOX_RETENTION_DAYS (default 7), except PROJECTED_EVENTS
+ *    (`ledger.posted` and `hold.*`). Those are the event log the read models are rebuilt from;
+ *    they grow with the ledger itself.
  *
  * An advisory lock makes sure only one instance cleans up at a time.
  */
@@ -45,8 +47,8 @@ export class MaintenanceService implements OnModuleInit, OnModuleDestroy {
       );
       const events = await c.query(
         `DELETE FROM outbox
-          WHERE published_at < now() - make_interval(days => $1) AND event_type <> 'ledger.posted'`,
-        [outboxDays],
+          WHERE published_at < now() - make_interval(days => $1) AND event_type <> ALL($2::text[])`,
+        [outboxDays, PROJECTED_EVENTS],
       );
       const deleted = { idempotencyKeys: keys.rowCount ?? 0, outboxEvents: events.rowCount ?? 0 };
       if (deleted.idempotencyKeys || deleted.outboxEvents) {
