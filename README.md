@@ -26,6 +26,7 @@ Built with **NestJS, TypeScript, PostgreSQL and Kafka**.
 |---|---|
 | Double spend under concurrency | Row locks (`SELECT ... FOR NO KEY UPDATE`), always taken in account-id order (no deadlocks) |
 | Overdraft | Checked in code **and** enforced by a `CHECK` constraint |
+| Promised money being spent | A hold reserves it: every debit checks `available = balance - held`, and the `CHECK` constraint covers held money too |
 | Unbalanced books | Deferred constraint trigger: the entries of every transaction must sum to 0 at commit |
 | Client retries / double clicks | `Idempotency-Key` header: the stored response is replayed, the same key with a different body is rejected (422) |
 | Lost or phantom events (dual write) | Transactional outbox: events are written in the same DB transaction as the money movement, then relayed to Kafka |
@@ -63,11 +64,12 @@ npm run fx-test           # currency conversion, rounding, concurrent opposite c
 npm run load-test         # throughput and latency, then consistency checks
 ```
 
-Two tests start their own API instance from the compiled code:
+These tests start their own API instance from the compiled code:
 
 ```bash
 npm run build
 npm run permissions-test   # runs next to a started API (own port)
+npm run hold-test          # payment holds on two replicas: races, expiry, half-way failures, kill -9 (own ports)
 npm run fx-feed-test       # exchange-rate feed against a local stub (own port)
 npm run shutdown-test      # SIGTERM with 300 requests in flight (own port)
 npm run crash-test         # stop `npm run start:dev` first: it needs port 3000 to start and kill the API itself
@@ -96,22 +98,32 @@ curl -X POST localhost:3000/transfers -H 'content-type: application/json' -H 'id
 curl -X POST localhost:3000/payouts -H 'content-type: application/json' -H 'idempotency-key: po-1' \
   -d '{"accountId":"<alice>","amount":2500,"currency":"INR","destination":"upi:alice@okbank"}'
 curl localhost:3000/payouts/<payoutId>
+
+# payment hold: reserve now, let the payee take the money later, in one or several parts
+curl -X POST localhost:3000/holds -H 'content-type: application/json' -H 'idempotency-key: hold-1' \
+  -d '{"fromAccountId":"<alice>","toAccountId":"<shop>","amount":3000,"currency":"INR","expiresInSeconds":86400}'
+curl -X POST localhost:3000/holds/<holdId>/captures -H 'content-type: application/json' -H 'idempotency-key: cap-1' \
+  -d '{"amount":2000,"final":true}'
 ```
 
 | Method | Path | Purpose |
 |---|---|---|
 | POST | `/accounts` | Create an account |
-| GET | `/accounts/:id` | Balance (write side, strongly consistent) |
+| GET | `/accounts/:id` | Balance, held and available amount (write side, strongly consistent) |
 | GET | `/accounts/:id/entries` | Last 100 ledger entries |
 | POST | `/transfers` | Move money between two accounts (needs `Idempotency-Key`) |
 | POST | `/fx-transfers` | Convert between accounts of different currencies (needs `Idempotency-Key`) |
+| POST | `/holds` | Reserve money for a payee (needs `Idempotency-Key`) |
+| GET | `/holds/:id` | Hold status: `ACTIVE`, `CAPTURED`, `RELEASED` or `EXPIRED` |
+| POST | `/holds/:id/captures` | Move held money to the payee; `final` gives the rest back (needs `Idempotency-Key`) |
+| POST | `/holds/:id/release` | Give the rest of a hold back to the payer |
 | GET / PUT / DELETE | `/fx-rates`, `/fx-rates/:base/:quote` | List rates; set or remove a rate (admin) |
 | POST | `/fx-rates/refresh` | Fetch the rate feed now (admin) |
 | GET | `/system-accounts/:kind/:currency` | The `world`, `payouts-clearing` or `fx` account of a currency (admin) |
 | POST | `/payouts` | Start a payout (needs `Idempotency-Key`), returns 202 |
 | GET | `/payouts/:id` | Payout status: `RESERVED`, `SETTLED` or `REVERSED` |
 | POST | `/payouts/:id/retry` | Hand a parked payout back to the worker (admin) |
-| GET | `/read/accounts/:id/summary` | Balance and totals from the read model (eventually consistent) |
+| GET | `/read/accounts/:id/summary` | Balance, held and available amount and totals from the read model (eventually consistent) |
 | GET | `/read/accounts/:id/daily` | Credits and debits per day |
 | GET | `/read/status` | Read-side lag and a consistency check against the ledger |
 | GET | `/fake-bank/payments/:payoutId` | What the simulated bank saw for a payout; used by the tests (admin) |
@@ -135,7 +147,8 @@ curl -H 'Authorization: Bearer alice-secret' localhost:3000/accounts/<id>     # 
 What a client key can do:
 
 - create accounts (they belong to that client) and read them: balance, entries, read model, payouts;
-- move money **out of its own accounts only**: transfers, conversions and payouts. Paying *into* someone else's account is allowed;
+- move money **out of its own accounts only**: transfers, conversions, payouts and holds. Paying *into* someone else's account is allowed;
+- capture or release the holds that pay **into** its accounts. The payer can see such a hold but not end it;
 - nothing on other clients' accounts: reads answer `404` (as if the account did not exist), writes answer `403`;
 - nothing on system accounts. Deposits debit the `world` account, so only an admin key can make them.
 
@@ -189,16 +202,42 @@ FX_FEED_URL=frankfurter FX_FEED_CURRENCIES=INR,USD,EUR FX_FEED_SPREAD_BPS=50 npm
 `fx-feed-test` checks all of this against a local stub. CI also calls the real public feed once per run with the
 same parsing code; that step is allowed to fail, because a third-party outage should not break the build.
 
+## Payment holds
+
+A hold reserves money on the payer's account without moving it, the way a card authorization does. The payee takes
+the money later (capture), in one or several parts, or gives it back (release). What nobody takes in time expires.
+
+```
+POST /holds ──▶ ACTIVE ──┬─ capture of the full rest, or a capture with "final": true ─▶ CAPTURED
+   payer: held + amount  ├─ release by the payee ─────────────────────────────────────▶ RELEASED
+                         └─ expires_at passed, closed by the expiry worker ────────────▶ EXPIRED
+```
+
+An account has three amounts: `balance` (the sum of its entries), `held` (the open part of its active holds) and
+`available = balance - held`. Everything that takes money out of an account checks `available`.
+
+- **A hold is not a posting.** It writes no ledger entries; each capture is one ordinary ledger transaction with the reference `hold:<id>:capture`.
+- **Only the payee captures or releases.** If the payer could release, a hold would guarantee nothing.
+- **A capture after `expires_at` is refused (`409`)**, even if the worker has not closed the hold yet and even if the capture arrived in time but had to wait for a lock. The database clock decides, read after the hold row is locked.
+- **The worker runs in every replica** (`HOLD_EXPIRY_POLL_MS`). Each hold is closed in its own transaction under a row lock, so it is closed once, and one hold that cannot be closed does not stop the others.
+- **Lock order:** first the hold row, then the accounts in id order. Every code path keeps it, which is what prevents deadlocks.
+- **Lifetime:** `expiresInSeconds` (1 second to 30 days), otherwise `HOLD_DEFAULT_TTL_SECONDS`.
+
+After the first rolling deploy of this feature, run `npm run rebuild-read-model` once. While old and new replicas run
+side by side, an old one can take a hold event from Kafka and ignore it, because it does not know the type yet.
+`GET /read/status` shows this as `mismatchedAccounts`. The write side is not affected: the `CHECK` constraint stops an
+old replica from spending held money.
+
 ## Data retention
 
 A background job runs every hour (`MAINTENANCE_INTERVAL_MS`) and deletes:
 
 - idempotency keys older than `IDEMPOTENCY_RETENTION_HOURS` (default 24);
-- published outbox events older than `OUTBOX_RETENTION_DAYS` (default 7), except `ledger.posted`.
+- published outbox events older than `OUTBOX_RETENTION_DAYS` (default 7), except `ledger.posted` and `hold.*`.
 
-`ledger.posted` rows are the event log the read models are rebuilt from, so they are kept; they grow with the ledger itself.
-A retry that arrives after its idempotency key expired is refused with `409`: the unique key on the transaction
-or payout still prevents a second execution.
+The `ledger.posted` and `hold.*` rows are the event log the read models are rebuilt from, so they are kept; they grow with the ledger itself.
+A retry that arrives after its idempotency key expired is refused with `409`: the unique key on the transaction,
+payout or hold still prevents a second execution.
 
 ## Events
 
@@ -208,6 +247,7 @@ or payout still prevents a second execution.
 | `transfer.completed` | `ledger.events` | A transfer request succeeded |
 | `fx.converted` | `ledger.events` | A currency conversion succeeded |
 | `payout.reserved` / `payout.settled` / `payout.reversed` | `ledger.events` | Payout state changes |
+| `hold.created` / `hold.captured` / `hold.released` / `hold.expired` | `ledger.events` | Hold state changes; `heldDelta` is what the event adds to the payer's held amount |
 | `payout.dead_lettered` | `ledger.payouts.dlq` | Retries were exhausted and the payout was refunded |
 | `payout.needs_reconciliation` | `ledger.payouts.dlq` | The bank's answer is unknown; a person has to look |
 
@@ -265,7 +305,8 @@ implement the same two methods as `HttpBankClient`.
 
 ## Read side (CQRS)
 
-`rm_account_balances` and `rm_account_daily` are written only by the projection consumer, from `ledger.posted` events.
+`rm_account_balances` and `rm_account_daily` are written only by the projection consumer: balances and totals from
+`ledger.posted` events, held amounts from `hold.*` events.
 
 - **Idempotent**: the event id goes into `processed_events` in the same transaction as the updates. A redelivered event changes nothing.
 - **Order-independent**: every update is an addition, so events may arrive in any order and from any partition.
@@ -396,6 +437,7 @@ npm run observability-check     # verifies the whole chain below
 |---|---|
 | `http_request_duration_seconds` | Request rate, latency percentiles and status codes per route |
 | `ledger_transfers_total{result}` | Transfers committed vs answered from the idempotency store |
+| `holds_total{action}`, `holds_active` | Holds created, captured, released and expired, and how many are open |
 | `outbox_unpublished_events`, `outbox_oldest_unpublished_age_seconds` | Outbox backlog. This is the alert for "Kafka is down or the relay is stuck" |
 | `outbox_published_events_total{topic}` | Events published; anything on the dead-letter topic deserves a look |
 | `payout_bank_calls_total{outcome}`, `payouts_finalized_total{status}` | Bank health and payout results, including `NEEDS_RECONCILIATION` |
@@ -457,6 +499,8 @@ Everything is set through environment variables (or a `.env` file). All of them 
 | `PAYOUT_BACKOFF_BASE_MS` / `PAYOUT_BACKOFF_MAX_MS` | `1000` / `60000` | Exponential backoff between attempts |
 | `PAYOUT_LEASE_SECONDS` | `30` | How long a worker holds a payout while calling the bank |
 | `PAYOUT_BANK_TIMEOUT_MS` | `10000` | Timeout of one bank call; must be shorter than the lease |
+| `HOLD_DEFAULT_TTL_SECONDS` | `604800` | Lifetime of a hold that does not ask for one (7 days) |
+| `HOLD_EXPIRY_POLL_MS` | `1000` | How often expired holds are closed (`0` = never on this instance) |
 | `BANK_URL` | empty (in-process bank) | Base URL of a bank reached over HTTP |
 | `BANK_API_SECRET` | `dev-bank-secret` | Shared secret for signing bank requests |
 | `MOCK_BANK_PORT` | `4000` | Port of the mock bank service |
@@ -468,7 +512,7 @@ Everything is set through environment variables (or a `.env` file). All of them 
 | `FX_RATE_MAX_AGE_HOURS` | `96` | Feed rates older than this are refused (`0` = no limit) |
 | `MAINTENANCE_INTERVAL_MS` | `3600000` | How often old rows are cleaned up (`0` = never) |
 | `IDEMPOTENCY_RETENTION_HOURS` | `24` | How long idempotency keys are kept |
-| `OUTBOX_RETENTION_DAYS` | `7` | How long published events (except `ledger.posted`) are kept |
+| `OUTBOX_RETENTION_DAYS` | `7` | How long published events (except `ledger.posted` and `hold.*`) are kept |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | empty (tracing off) | Where traces are sent, e.g. `http://localhost:4318` |
 | `OTEL_SERVICE_NAME` | `ledger-engine` | Service name shown in the trace viewer |
 
@@ -484,7 +528,8 @@ Everything is set through environment variables (or a `.env` file). All of them 
 - **Orchestrated saga instead of choreography.** One worker owns the payout state, which makes retries, timeouts and compensation explicit and testable.
 - **Check the bank before compensating.** After a transient failure the bank may have paid; refunding blindly would lose money. The remaining gap is a request that is still in flight at the bank when the status is checked; a real integration needs the bank to expire or cancel it.
 - **Read models in the same database, in separate tables.** Enough to show the pattern; in production they would move to their own store.
-- **Rebuild replays the `ledger.posted` rows of the outbox table.** That is why the cleanup job never deletes them.
+- **Rebuild replays the `ledger.posted` and `hold.*` rows of the outbox table.** That is why the cleanup job never deletes them.
+- **A hold is a column, a payout reservation is a posting.** The payout money has left the customer's account and waits in clearing. Held money still belongs to the payer, so the balance and the statement must not change until a capture.
 
 Not in scope, because each needs an account with a third party: an integration with a real payment provider (the bank is a mock service behind the same HTTP client), live market exchange rates (the feed delivers daily reference rates), and a deployment to a real cloud (the Kubernetes setup is tested on a local cluster).
 
@@ -503,3 +548,4 @@ Not in scope, because each needs an account with a third party: an integration w
 - [x] Multiple currencies, conversion and an exchange-rate feed
 - [x] Bank as a separate HTTP service, outage handling with operator retry
 - [x] Kubernetes manifests (two replicas), deployed and tested in CI
+- [x] Payment holds: partial captures, release, expiry worker

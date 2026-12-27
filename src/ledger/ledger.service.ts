@@ -43,7 +43,7 @@ export class LedgerService {
     // With FOR UPDATE, two concurrent payouts of one account deadlock: each inserts its payout
     // row (key-share lock on the account) and then waits for the other to release it.
     const { rows: accounts } = await c.query(
-      `SELECT id, currency, balance, allow_negative FROM accounts
+      `SELECT id, currency, balance, held, allow_negative FROM accounts
         WHERE id = ANY($1::uuid[]) ORDER BY id FOR NO KEY UPDATE`,
       [[p.fromAccountId, p.toAccountId]],
     );
@@ -53,7 +53,8 @@ export class LedgerService {
     if (from.currency !== currency || to.currency !== currency) {
       throw new UnprocessableEntityException('currency mismatch');
     }
-    if (!from.allow_negative && BigInt(from.balance) < amount) {
+    // Money under a hold is still on the account but may not be spent.
+    if (!from.allow_negative && BigInt(from.balance) - BigInt(from.held) < amount) {
       throw new UnprocessableEntityException('insufficient funds');
     }
 

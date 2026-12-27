@@ -3,7 +3,7 @@ import { Consumer, KafkaMessage } from 'kafkajs';
 import { EVENTS_TOPIC, KafkaService } from '../kafka/kafka.service';
 import { projectionEventsTotal } from '../observability/metrics';
 import { SpanKind, endSpans, startSpanFrom } from '../observability/trace';
-import { LedgerEvent, ProjectionService } from './projection.service';
+import { LedgerEvent, ProjectionService, isHoldEvent } from './projection.service';
 
 const CHUNK = 500; // events per database transaction
 
@@ -111,6 +111,11 @@ export class ProjectionConsumer implements OnModuleInit, OnModuleDestroy {
         const valid =
           d && typeof d.fromAccountId === 'string' && typeof d.toAccountId === 'string' &&
           /^\d+$/.test(String(d.amount)) && typeof d.currency === 'string' && typeof d.createdAt === 'string';
+        if (!valid) return undefined;
+      }
+      if (isHoldEvent(event.type)) {
+        const d = event.data;
+        const valid = d && typeof d.from_account_id === 'string' && typeof d.currency === 'string' && /^-?\d+$/.test(String(d.heldDelta));
         if (!valid) return undefined;
       }
       return event;

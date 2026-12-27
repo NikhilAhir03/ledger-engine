@@ -11,7 +11,9 @@ class CreateAccountDto {
   @IsOptional() @IsString() @MaxLength(100) owner?: string;
 }
 
-const ACCOUNT_COLUMNS = `id, name, currency, balance::text AS balance, owner, created_at`;
+/** held: reserved by active holds. available: what can be spent. */
+const ACCOUNT_COLUMNS = `id, name, currency, balance::text AS balance, held::text AS held,
+  (balance - held)::text AS available, owner, created_at`;
 
 @Controller()
 export class AccountsController {

@@ -31,6 +31,12 @@ export const fxFeedLastSuccess = new Gauge({
   help: 'When the exchange-rate feed was last refreshed completely',
 });
 
+export const holdsTotal = new Counter({
+  name: 'holds_total',
+  help: 'Committed changes of payment holds; replayed requests are not counted',
+  labelNames: ['action'],
+});
+
 export const payoutsCreatedTotal = new Counter({
   name: 'payouts_created_total',
   help: 'Accepted payout requests',
@@ -73,6 +79,10 @@ export const outboxOldestAge = new Gauge({
 export const payoutsInFlight = new Gauge({
   name: 'payouts_in_flight',
   help: 'Payouts reserved but not yet settled or reversed',
+});
+export const holdsActive = new Gauge({
+  name: 'holds_active',
+  help: 'Holds that are neither captured, released nor expired',
 });
 export const pgPoolConnections = new Gauge({
   name: 'pg_pool_connections',
